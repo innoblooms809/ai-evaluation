@@ -1,0 +1,154 @@
+"""End-to-end tests of pipeline6 with a fake model (no GPU, no weights).
+
+The fake model gives full marks when the student's answer shares enough words with the
+model answer, and answers the mapper's / key-reader's JSON prompts sensibly. That is
+enough to check what the pipeline itself decides: which answer goes to which part,
+rule-marked objective questions, OR and "attempt any N", uploaded model answers, totals.
+
+Run:  python -m pytest tests/test_pipeline_structured.py -q
+"""
+
+import copy
+import json
+import os
+import re
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import pipeline6 as p  # noqa: E402
+from tests.test_paper_structure import KEY_SHEET, PAPER, STUDENT  # noqa: E402
+
+CALLS = []
+
+
+def _words(text):
+    return {w for w in re.findall(r"[a-z]{4,}", (text or "").lower())}
+
+
+def fake_generate(prompt, image_paths=None, max_new_tokens=1024):
+    CALLS.append(prompt)
+    if "MODEL ANSWER SHEET" in prompt:          # key reader: nothing it can add
+        return json.dumps({"answers": []})
+    if '"is_match"' in prompt:                   # Stage 2 adjudication
+        return json.dumps({"is_match": True, "confidence": 0.9, "reasoning": "ok"})
+    if '"found"' in prompt:                       # Stage 2b search
+        return json.dumps({"found": False, "answer_text": "", "confidence": 0.0, "reasoning": "-"})
+    if '"answers"' in prompt:                     # Stage 3 whole-sheet
+        return json.dumps({"answers": []})
+    if '"visual_score"' in prompt:
+        return json.dumps({"visual_score": 0, "diagram_feedback": "", "labels_correct": [], "labels_missing": []})
+    if '"text_marks"' in prompt:
+        return json.dumps({"text_marks": 1, "visual_marks": 0, "has_diagram": False})
+    marks = float(re.search(r"Text Marks: ([\d.]+)", prompt).group(1))
+    student = re.search(r"<STUDENT_ANSWER>\n(.*)\n</STUDENT_ANSWER>", prompt, re.DOTALL).group(1)
+    m = re.search(r"MODEL ANSWER:\n(.*?)\n\nRUBRIC:", prompt, re.DOTALL)
+    model = m.group(1) if m else ""
+    if not model:   # no key: the fake gives half marks to any answer
+        score = marks / 2
+    else:
+        overlap = len(_words(student) & _words(model)) / max(len(_words(model)), 1)
+        score = marks if overlap >= 0.3 else 0.0
+    return json.dumps({"score": score, "reasoning": "fake", "feedback": "fake", "strengths": [], "missing_concepts": []})
+
+
+@pytest.fixture(autouse=True)
+def fake_model(monkeypatch):
+    CALLS.clear()
+    monkeypatch.setattr(p, "get_vl_model", lambda: (None, None))
+    monkeypatch.setattr(p, "generate_with_vl", fake_generate)
+    p._KEY_EXTRACTION_CACHE.clear()
+
+
+def by_id(result):
+    return {q.questionId: q for q in result.questions}
+
+
+def test_structured_paper_typed_keys():
+    r = p.run_pipeline6("", "", STUDENT, student_id="s1", exam_id="e1", paper=copy.deepcopy(PAPER))
+    q = by_id(r)
+    assert list(q) == ["Q.1", "Q.2", "Q.3", "Q.4", "Q.5.a", "Q.5.b.i", "Q.5.b.ii", "Q.5.c",
+                       "Q.6.i", "Q.6.ii", "Q.7", "Q.7.or", "Q.8"]
+    # Objective questions: marked by rule, no model call.
+    assert q["Q.1"].method == "rule_mcq" and q["Q.1"].marks.obtained == 1
+    assert q["Q.2"].method == "rule_true_false" and q["Q.2"].marks.obtained == 1
+    assert q["Q.3"].method == "rule_blank" and q["Q.3"].marks.obtained == 1
+    assert q["Q.4"].method == "rule_match" and q["Q.4"].marks.obtained == 3
+    assert q["Q.6.i"].method == "rule_mcq" and q["Q.6.i"].marks.obtained == 1
+    assert q["Q.8"].method == "rule_assertion_reason" and q["Q.8"].marks.obtained == 1
+    # Sub-parts keep their own answers and marks.
+    assert q["Q.5.b.i"].studentAnswer == "Ribosome" and q["Q.5.b.i"].marks.maximum == 1
+    assert q["Q.5.b.ii"].label == "5 (b) (ii)" and q["Q.5.b.ii"].parentId == "Q.5.b" and q["Q.5.b.ii"].rootId == "Q.5"
+    assert q["Q.5.b.ii"].path == ["Q.5", "Q.5.b", "Q.5.b.ii"]
+    # Q5 is "attempt any 2": (c) was not answered and does not count.
+    assert q["Q.5.c"].counted is False
+    # Q7: the student wrote OR — the alternative counts, the main question does not.
+    assert q["Q.7"].counted is False and q["Q.7"].status == "Not Attempted"
+    assert q["Q.7.or"].counted is True and q["Q.7.or"].marks.obtained == 5
+    assert r.orChoices["Q.7"] == "or"
+    # Comprehension parts get the passage in their prompt.
+    assert any("PASSAGE / CASE" in c and "Forests are home" in c for c in CALLS)
+    assert r.summary.totalMarks == 19
+    tree = {n["id"]: n for n in r.tree}
+    assert tree["Q.5"]["marks"] == {"obtained": 4.0, "maximum": 4.0} and tree["Q.5"]["attemptAny"] == 2
+    assert tree["Q.7"]["chosen"] == "or"
+    assert r.summary.obtainedMarks == sum(n["marks"]["obtained"] for n in r.tree)
+
+
+def test_structured_paper_uploaded_key():
+    data = copy.deepcopy(PAPER)
+    for q in data["questions"]:
+        q.pop("answer", None)
+        for part in q.get("parts", []):
+            part.pop("answer", None)
+            for sub in part.get("parts", []):
+                sub.pop("answer", None)
+        if "or" in q:
+            q["or"].pop("answer", None)
+    r = p.run_pipeline6("", KEY_SHEET, STUDENT, student_id="s1", exam_id="e1", paper=data)
+    q = by_id(r)
+    # The uploaded (OCR, markdown) key is read per part, so objective questions still mark by rule.
+    assert q["Q.1"].method == "rule_mcq" and q["Q.1"].marks.obtained == 1
+    assert q["Q.4"].method == "rule_match" and q["Q.4"].marks.obtained == 3
+    assert q["Q.5.b.i"].expectedAnswer == "Ribosome"
+    assert q["Q.7.or"].expectedAnswer.startswith("Carbon moves")
+    assert not any(qq.needsReview and "No model answer" in " ".join(qq.reviewReasons) for qq in r.questions)
+
+
+def test_part_without_any_key_is_marked_and_flagged():
+    data = copy.deepcopy(PAPER)
+    data["questions"][4]["parts"][0].pop("answer")   # Q.5 (a) has no model answer
+    r = p.run_pipeline6("", "", STUDENT, paper=data)
+    qa = by_id(r)["Q.5.a"]
+    assert qa.marks.obtained == 1          # the fake model's "half marks" for an unkeyed part
+    assert qa.needsReview and any("No model answer" in x for x in qa.reviewReasons)
+
+
+def test_or_answered_without_writing_or():
+    sheet = STUDENT.replace("7. OR\n", "7. ")
+    r = p.run_pipeline6("", "", sheet, paper=copy.deepcopy(PAPER))
+    assert r.orChoices["Q.7"] == "or"
+    assert by_id(r)["Q.7.or"].marks.obtained == 5
+
+
+def test_plain_text_paper_still_works():
+    paper_text = "1. What is photosynthesis? [Marks: 2]\n2. Name the powerhouse of the cell. [Marks: 1]"
+    key_text = "1. Expected Answer: Plants make food using sunlight water and carbon dioxide\n2. Expected Answer: Mitochondria"
+    student = "1. Plants make their food using sunlight and water\n2. Mitochondria"
+    r = p.run_pipeline6(paper_text, key_text, student)
+    q = by_id(r)
+    assert q["Q.1"].marks.obtained == 2
+    assert q["Q.2"].marks.obtained == 1
+    assert r.summary.totalMarks == 3 and r.tree == []
+
+
+def test_markdown_key_in_plain_text_mode():
+    paper_text = "1. What is photosynthesis? [Marks: 2]\n2. Name the powerhouse of the cell. [Marks: 1]"
+    key_md = "## Answers\n**1.** Plants make food using sunlight water and carbon dioxide\n---\n**2.** Mitochondria"
+    student = "1. Plants make their food using sunlight and water\n2. Mitochondria"
+    r = p.run_pipeline6(paper_text, key_md, student)
+    q = by_id(r)
+    assert q["Q.1"].expectedAnswer.startswith("Plants make food")
+    assert q["Q.2"].marks.obtained == 1
