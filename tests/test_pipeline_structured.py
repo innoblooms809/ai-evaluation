@@ -152,3 +152,70 @@ def test_markdown_key_in_plain_text_mode():
     q = by_id(r)
     assert q["Q.1"].expectedAnswer.startswith("Plants make food")
     assert q["Q.2"].marks.obtained == 1
+
+
+# ── Uploaded model answers the label reader can't place ──────────────────────
+
+ONE_PART_PAPER = {
+    "schema": "viaexam.paper/v1",
+    "questions": [{"number": 1, "type": "long_answer", "text": "Explain photosynthesis.", "marks": 5}],
+}
+TWO_PART_PAPER = {
+    "schema": "viaexam.paper/v1",
+    "questions": [
+        {"number": 1, "type": "short_answer", "text": "What is osmosis?", "marks": 2},
+        {"number": 2, "type": "short_answer", "text": "What is diffusion?", "marks": 2},
+    ],
+}
+# A model answer sheet without question numbers, as OCR reads it.
+UNNUMBERED_KEY = (
+    "--- Page 1 ---\n\nPhotosynthesis is the process by which green plants make their food "
+    "from carbon dioxide and water using sunlight energy."
+)
+
+
+def test_one_part_paper_takes_the_whole_uploaded_key():
+    student = "1. Photosynthesis: green plants make their food from carbon dioxide and water using sunlight energy."
+    r = p.run_pipeline6("", UNNUMBERED_KEY, student, paper=copy.deepcopy(ONE_PART_PAPER))
+    (q,) = r.questions
+    assert q.expectedAnswer.startswith("Photosynthesis is the process")
+    assert "Page" not in q.expectedAnswer
+    assert not any("No model answer" in x for x in q.reviewReasons)
+    assert q.marks.obtained == 5                    # matched against the key, not half marks for "no key"
+    assert not any("MODEL ANSWER SHEET" in c for c in CALLS)   # no model call needed to place it
+
+
+def test_a_failed_key_read_is_not_remembered(monkeypatch):
+    def broken(prompt, image_paths=None, max_new_tokens=1024):
+        if "MODEL ANSWER SHEET" in prompt:
+            raise RuntimeError("model busy")
+        return fake_generate(prompt, image_paths, max_new_tokens)
+
+    monkeypatch.setattr(p, "generate_with_vl", broken)
+    assert p.fill_missing_keys_with_model(p.ps.parse_paper(copy.deepcopy(TWO_PART_PAPER)), "Osmosis is water moving.") == 0
+    assert not p._KEY_EXTRACTION_CACHE              # the next student asks again
+
+    def reader(prompt, image_paths=None, max_new_tokens=1024):
+        if "MODEL ANSWER SHEET" in prompt:
+            ids = re.findall(r"^- (\S+) \(", prompt, re.MULTILINE)
+            return json.dumps({"answers": [{"question_id": i, "answer_text": f"Answer for {i}"} for i in ids]})
+        return fake_generate(prompt, image_paths, max_new_tokens)
+
+    monkeypatch.setattr(p, "generate_with_vl", reader)
+    roots = p.ps.parse_paper(copy.deepcopy(TWO_PART_PAPER))
+    assert p.fill_missing_keys_with_model(roots, "Osmosis is water moving.") == 2
+    assert all(leaf.answer.text and leaf.answer.source == "uploaded" for leaf in p.ps.leaves(roots))
+
+
+def test_one_part_asked_and_one_answer_under_another_name(monkeypatch):
+    def reader(prompt, image_paths=None, max_new_tokens=1024):
+        if "MODEL ANSWER SHEET" in prompt:
+            asked = re.search(r"^- \S+ \([^)]*\): (.*)$", prompt, re.MULTILINE).group(1)
+            return json.dumps({"answers": [{"question_id": "Q1", "answer_text": f"Model answer to: {asked}"}]})
+        return fake_generate(prompt, image_paths, max_new_tokens)
+
+    monkeypatch.setattr(p, "generate_with_vl", reader)
+    roots = p.ps.parse_paper(copy.deepcopy(TWO_PART_PAPER))
+    assert p.fill_missing_keys_with_model(roots, "Osmosis is water moving. Diffusion is particles spreading.") == 2
+    texts = [leaf.answer.text for leaf in p.ps.leaves(roots)]
+    assert "osmosis" in texts[0].lower() and "diffusion" in texts[1].lower()

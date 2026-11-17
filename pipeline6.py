@@ -1507,10 +1507,19 @@ _key_cache_lock = threading.Lock()
 def fill_missing_keys_with_model(roots: List["ps.PaperNode"], key_text: str) -> int:
     """For leaves still without a key after reading the labels of an uploaded model answer,
     ask the model to find their answers in the sheet. Returns how many keys it filled."""
-    missing = [leaf for leaf in ps.leaves(roots) if leaf.answer.is_empty()]
+    all_leaves = ps.leaves(roots)
+    missing = [leaf for leaf in all_leaves if leaf.answer.is_empty()]
     if not missing or not key_text or not key_text.strip():
         return 0
     cleaned = ps.clean_ocr_markdown(key_text)
+    # A paper with ONE part to mark: the whole model answer sheet is that part's answer. Its
+    # sheet usually has no question number for the label reader to place, and no model is
+    # needed to say which part it answers (before, a failed or mislabelled reply left the
+    # only part marked "from the question alone").
+    if len(all_leaves) == 1 and len(missing) == 1:
+        whole = "\n".join(line for line in cleaned.split("\n") if not PAGE_LINE_RE.match(line.strip())).strip()
+        if whole:
+            return _set_uploaded_key(missing[0], whole)
     cache_key = hashlib.sha256(
         (cleaned + "\n".join(f"{l.id}|{ps.question_text(l)}" for l in missing)).encode("utf-8", "ignore")
     ).hexdigest()
@@ -1518,6 +1527,9 @@ def fill_missing_keys_with_model(roots: List["ps.PaperNode"], key_text: str) -> 
         found = _KEY_EXTRACTION_CACHE.get(cache_key)
     if found is None:
         found = {}
+        # Only a complete read is cached: after a failed model call the next student asks again,
+        # instead of every later evaluation of this exam reusing "no answers found".
+        complete = True
         # The sheet's own block for each question when its number was read, else the whole sheet.
         blocks = ps.texts_by_node(ps.segment_answers(roots, key_text))
         by_root: Dict[str, List[ps.PaperNode]] = {}
@@ -1538,34 +1550,52 @@ def fill_missing_keys_with_model(roots: List["ps.PaperNode"], key_text: str) -> 
                 )
                 try:
                     raw = generate_with_vl(prompt, max_new_tokens=1200)
-                    for item in _parse_fallback_answers(raw):
+                    items = _parse_fallback_answers(raw)
+                    ids = {l.id for l in chunk}
+                    for item in items:
                         qid = str(item.get("question_id") or "").strip()
                         text = str(item.get("answer_text") or "").strip()
-                        if qid in {l.id for l in chunk} and text:
+                        if qid in ids and text:
                             found[qid] = text
+                    # One part asked for, one answer back under another name ("Q1", "1"): it is that part's.
+                    if len(chunk) == 1 and chunk[0].id not in found:
+                        texts = [str(i.get("answer_text") or "").strip() for i in items if str(i.get("answer_text") or "").strip()]
+                        if len(texts) == 1:
+                            found[chunk[0].id] = texts[0]
                 except Exception as e:
+                    complete = False
                     logger.warning(f"[AnswerKey] Model could not read the uploaded key for {root_id}: {e}")
-        with _key_cache_lock:
-            if len(_KEY_EXTRACTION_CACHE) >= _KEY_EXTRACTION_CACHE_MAX:
-                _KEY_EXTRACTION_CACHE.pop(next(iter(_KEY_EXTRACTION_CACHE)))
-            _KEY_EXTRACTION_CACHE[cache_key] = found
+        if complete:
+            with _key_cache_lock:
+                if len(_KEY_EXTRACTION_CACHE) >= _KEY_EXTRACTION_CACHE_MAX:
+                    _KEY_EXTRACTION_CACHE.pop(next(iter(_KEY_EXTRACTION_CACHE)))
+                _KEY_EXTRACTION_CACHE[cache_key] = found
     filled = 0
     for leaf in missing:
         text = found.get(leaf.id)
         if not text:
             continue
-        leaf.answer.text = text
-        leaf.answer.source = "uploaded"
-        if leaf.type in ("mcq", "assertion_reason"):
-            choice = ps.read_option_choice(leaf, text)
-            if choice is not None:
-                leaf.answer.correct_option = choice
-        elif leaf.type == "true_false":
-            tf = ps.read_true_false(text)
-            if tf is not None:
-                leaf.answer.true_false = tf
-        filled += 1
+        filled += _set_uploaded_key(leaf, text)
     return filled
+
+
+# The OCR server's page lines, as clean_ocr_markdown leaves them ("[[PAGE:2]]").
+PAGE_LINE_RE = re.compile(r"^\[\[PAGE:\d+\]\]$")
+
+
+def _set_uploaded_key(leaf: "ps.PaperNode", text: str) -> int:
+    """A leaf's key from the uploaded model answer sheet (objective parts read their choice too)."""
+    leaf.answer.text = text
+    leaf.answer.source = "uploaded"
+    if leaf.type in ("mcq", "assertion_reason"):
+        choice = ps.read_option_choice(leaf, text)
+        if choice is not None:
+            leaf.answer.correct_option = choice
+    elif leaf.type == "true_false":
+        tf = ps.read_true_false(text)
+        if tf is not None:
+            leaf.answer.true_false = tf
+    return 1
 
 
 def structured_answer_blocks(
