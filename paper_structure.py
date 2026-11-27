@@ -35,6 +35,9 @@ the format partners send to the evaluation API):
 
     {
       "schema": "viaexam.paper/v1",
+      "language": "en" | "ar",     the language the paper is printed in (default "en");
+                                    an Arabic paper's students label parts (أ) (ب) (ج), write
+                                    صح / خطأ, س1, أو — all read here as (a) (b) (c), True/False, Q1, OR
       "questions": [Node, ...]
     }
     Node = {
@@ -50,14 +53,21 @@ the format partners send to the evaluation API):
       "assertion": "...", "reason": "...",              assertion_reason
       "match": {"left": [...], "right": [...], "headers": ["Column A", "Column B"]},
       "wordLimit": "80-100 words", "marks": 3, "hasDiagram": false,
+      "figures": ["data:image/png;base64,…" | "https://…"],   the question's own figure(s)
       "numbering": "alpha" | "roman" | "numeric" | "upper",   labels of its parts
       "attemptAny": 2,                                  null = attempt all parts
       "answer": {"text": "...", "correctOption": 1, "trueFalse": true,
                  "matchKey": [2, 0, 1], "acceptedAnswers": ["..."],
-                 "keywords": ["..."], "markingScheme": "..."},
+                 "keywords": ["..."], "markingScheme": "...",
+                 "notes": "...",                        the examiner's notes ("accept …")
+                 "diagrams": ["data:image/png;base64,…" | "https://…"]},   reference diagram(s)
       "parts": [Node, ...],
       "or": Node                                        internal-choice alternative
     }
+
+    An "answer" on a question WITH parts carries what the teacher wrote for the whole
+    question (notes, marking scheme, keywords, reference diagram): every part inherits it
+    (inherited_guidance).
 """
 
 from __future__ import annotations
@@ -94,6 +104,99 @@ ROMAN_INDEX = {r: i for i, r in enumerate(ROMAN)}
 # Hindi option letters students write instead of a/b/c/d.
 HINDI_OPTION_LETTERS = {"क": 0, "ख": 1, "ग": 2, "घ": 3, "अ": 0, "ब": 1, "स": 2, "द": 3}
 
+# ── Arabic papers ────────────────────────────────────────────────────────────────
+# An Arabic paper letters its options and parts with the 28 letters in abjad order — (أ) (ب) (ج) (د)
+# (هـ) (و) (ز) (ح) (ط) (ي) … — where an English one has (a) (b) (c); its second level is numbered
+# (1) (2) (3) instead of (i) (ii). The same list as the paper builder's (paperLocale.ts).
+ARABIC_LABEL_LETTERS = [
+    "أ", "ب", "ج", "د", "هـ", "و", "ز", "ح", "ط", "ي", "ك", "ل", "م", "ن",
+    "س", "ع", "ف", "ص", "ق", "ر", "ش", "ت", "ث", "خ", "ذ", "ض", "ظ", "غ",
+]
+_AR_ALEF_FORMS = ("ا", "إ", "آ")   # أ written without its hamza, or with another one
+
+
+def _arabic_letter_table() -> Dict[str, int]:
+    """Arabic letter → its position (0 = أ): "هـ" is also read as plain "ه", أ in all its forms."""
+    table: Dict[str, int] = {}
+    for i, letter in enumerate(ARABIC_LABEL_LETTERS):
+        table[letter.rstrip("ـ")] = i
+    for form in _AR_ALEF_FORMS:
+        table[form] = 0
+    return table
+
+
+# Bare option letters an answer may consist of ("ب", "ب- الماء"); a letter only counts when the
+# question has that many options.
+ARABIC_OPTION_LETTERS = _arabic_letter_table()
+# Students copy those labels. The readers below turn them into the Latin labels the rest of this
+# module works with: the n-th letter → the n-th Latin letter (ط → i, ي → j, …). Latin has 26: the
+# 27th and 28th (ظ, غ) stay as written, as an English paper's parts after (z) are numbered.
+_AR_TO_LATIN = {letter: chr(97 + i) for letter, i in ARABIC_OPTION_LETTERS.items() if i < 26}
+_AR_LETTER = "[" + "".join(_AR_TO_LATIN) + "]"
+# Only the first five after a number ("5ب", "5-ب"): "5 و 6" is "5 and 6", not 5 (f).
+_AR_ATTACHED_LETTER = "[أاإآبجده]"
+
+ASSERTION_REASON_OPTIONS_AR = [
+    "كلٌّ من الادعاء (أ) والسبب (ر) صحيح، والسبب (ر) تفسير صحيح للادعاء (أ).",
+    "كلٌّ من الادعاء (أ) والسبب (ر) صحيح، لكن السبب (ر) ليس تفسيرًا صحيحًا للادعاء (أ).",
+    "الادعاء (أ) صحيح، لكن السبب (ر) خطأ.",
+    "الادعاء (أ) خطأ، لكن السبب (ر) صحيح.",
+]
+
+# "السؤال الأول" (the first question) → 1.
+_AR_ORDINALS = [
+    ("الحادي عشر", 11), ("الثاني عشر", 12), ("الأول", 1), ("الاول", 1), ("الثاني", 2), ("الثالث", 3),
+    ("الرابع", 4), ("الخامس", 5), ("السادس", 6), ("السابع", 7), ("الثامن", 8), ("التاسع", 9), ("العاشر", 10),
+]
+_AR_QUESTION_WORDS = r"(?:السؤال|سؤال|الإجابة|الاجابة|إجابة|اجابة|الجواب|جواب)"
+_AR_ORDINAL_RE = re.compile(
+    rf"^(\s*{_AR_QUESTION_WORDS}\s*)(" + "|".join(re.escape(w) for w, _ in _AR_ORDINALS) + r")(?![^\W\d_])"
+)
+_AR_ORDINAL_NUMBER = dict(_AR_ORDINALS)
+_HAS_ARABIC = re.compile(r"[\u0600-\u06FF]")
+_AR_PAREN_LABEL_RE = re.compile(rf"\(\s*({_AR_LETTER})ـ?\s*\)|\)\s*({_AR_LETTER})ـ?\s*\(")
+_AR_LEAD_LABEL_RE = re.compile(rf"^(\s*)({_AR_LETTER})ـ?\s*([).:\-–])(?=\s|$|\()", re.MULTILINE)
+_AR_AFTER_NUMBER_RE = re.compile(rf"(?<=\d)([.\-]?\s?)({_AR_ATTACHED_LETTER})ـ?(?![^\W\d_])")
+# Harakat, Quranic marks and the tatweel: not letters, and they would split words apart.
+_AR_MARKS_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
+_AR_FOLD = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه", "ؤ": "و", "ئ": "ي"})
+
+
+def paper_language(value: Any) -> str:
+    """"ar" for an Arabic paper ("ar", "ar-SA", "arabic"), else "en"."""
+    v = str(value or "").strip().lower()
+    return "ar" if v.startswith("ar") else "en"
+
+
+def fold_arabic(text: str) -> str:
+    """Arabic spelled one way for comparison: no harakat / tatweel, one alef, ى → ي, ة → ه."""
+    if not text or not _HAS_ARABIC.search(text):
+        return text or ""
+    return _AR_MARKS_RE.sub("", text).translate(_AR_FOLD)
+
+
+def latinize_labels(text: str) -> str:
+    """Arabic part / option labels → the Latin ones: "(ب)" → "(b)", "ج)" / "ج-" at a line start →
+    "c)", "5ب" / "5-ب" → "5b" / "5-b". The rest of the text is left as written, and every
+    label keeps its length, so positions in the text stay the same (except "هـ", written with a
+    tatweel)."""
+    if not text or not _HAS_ARABIC.search(text):
+        return text or ""
+    s = _AR_PAREN_LABEL_RE.sub(lambda m: f"({_AR_TO_LATIN[m.group(1) or m.group(2)]})", text)
+    # "ب-" (how Arabic writers label parts) reads as "b)"; the dash keeps its place.
+    s = _AR_LEAD_LABEL_RE.sub(
+        lambda m: f"{m.group(1)}{_AR_TO_LATIN[m.group(2)]}{')' if m.group(3) in '-–' else m.group(3)}", s)
+    s = _AR_AFTER_NUMBER_RE.sub(lambda m: f"{m.group(1)}{_AR_TO_LATIN[m.group(2)]}", s)
+    return s
+
+
+def _arabic_line_for_parsing(line: str) -> str:
+    """A student's line as the label reader sees it: "السؤال الثاني" → "السؤال 2", Arabic labels in Latin."""
+    if not line or not _HAS_ARABIC.search(line):
+        return line
+    line = _AR_ORDINAL_RE.sub(lambda m: f"{m.group(1)}{_AR_ORDINAL_NUMBER[m.group(2)]}", line)
+    return latinize_labels(line)
+
 # Paper-builder type names and common aliases → node types.
 TYPE_ALIASES = {
     "mcq": "mcq", "multiple choice": "mcq", "multiple_choice": "mcq", "multiplechoice": "mcq",
@@ -126,12 +229,20 @@ class AnswerKey:
     accepted: List[str] = field(default_factory=list)
     keywords: List[str] = field(default_factory=list)
     marking_scheme: str = ""
+    # The examiner's notes ("accept alternative answers such as …", "ignore spelling").
+    notes: str = ""
+    # Reference diagram(s) of the model answer: data URLs or http(s) URLs.
+    diagrams: List[str] = field(default_factory=list)
     # "structured" (typed in the paper builder) or "uploaded" (OCR of a model answer file).
     source: str = "structured"
 
     def is_empty(self) -> bool:
         return not (self.text.strip() or self.correct_option is not None or self.true_false is not None
-                    or any(v is not None for v in self.match_key) or self.accepted)
+                    or any(v is not None for v in self.match_key) or self.accepted or self.diagrams)
+
+    def has_guidance(self) -> bool:
+        """Anything that tells the evaluator how to mark (besides the answer itself)."""
+        return bool(self.marking_scheme.strip() or self.notes.strip() or self.keywords or self.diagrams)
 
 
 @dataclass
@@ -153,6 +264,7 @@ class PaperNode:
     match_headers: Tuple[str, str] = ("Column A", "Column B")
     word_limit: str = ""
     has_diagram: bool = False
+    figures: List[str] = field(default_factory=list)   # the question's own figure(s), as image refs
     numbering: str = "alpha"      # how its parts are labelled
     attempt_any: Optional[int] = None
     answer: AnswerKey = field(default_factory=AnswerKey)
@@ -163,6 +275,7 @@ class PaperNode:
     depth: int = 0                # 0 = top-level question
     choice: str = "main"          # "or" for an alternative and everything inside it
     order: int = 0                # position in printed order (set by parse_paper)
+    lang: str = "en"              # the paper's language ("ar": Arabic labels, Arabic feedback)
 
     @property
     def is_leaf(self) -> bool:
@@ -289,8 +402,21 @@ def normalize_type(raw: Any, has_options: bool = False) -> str:
     return "mcq" if has_options else "short_answer"
 
 
-def part_token(index: int, numbering: str) -> Tuple[str, str]:
-    """(id token, printed label) of the part at `index` (0-based)."""
+def part_token(index: int, numbering: str, lang: str = "en") -> Tuple[str, str]:
+    """(id token, printed label) of the part at `index` (0-based).
+
+    The id token is always Latin (Q.5.b.ii), whatever the paper's language; the printed label is
+    the paper's own: "(ب)" for letters and "(2)" for Roman numerals on an Arabic paper."""
+    tok, label = _part_token_en(index, numbering)
+    if lang == "ar":
+        if numbering in ("roman", "numeric"):
+            label = f"({index + 1})"
+        elif index < len(ARABIC_LABEL_LETTERS):
+            label = f"({ARABIC_LABEL_LETTERS[index]})"
+    return tok, label
+
+
+def _part_token_en(index: int, numbering: str) -> Tuple[str, str]:
     if numbering == "roman":
         tok = ROMAN[index] if index < len(ROMAN) else str(index + 1)
         return tok, f"({tok})"
@@ -341,12 +467,31 @@ def _parse_answer(raw: Any) -> AnswerKey:
     if isinstance(kws, list):
         key.keywords = [_text(k) for k in kws if _text(k)]
     elif isinstance(kws, str) and kws.strip():
-        key.keywords = [k.strip() for k in re.split(r"[,;]", kws) if k.strip()]
+        key.keywords = [k.strip() for k in re.split(r"[,;،؛]", kws) if k.strip()]
+    key.notes = _text(raw.get("notes") or raw.get("examinerNotes") or raw.get("note"))
+    key.diagrams = _image_refs(raw.get("diagrams"), raw.get("diagram"), raw.get("diagramUrl"), raw.get("diagramDataUrl"))
     return key
 
 
+def _image_refs(*values: Any) -> List[str]:
+    """Image references (data URL, http(s) URL or path) from strings / lists, without duplicates."""
+    out: List[str] = []
+    for value in values:
+        items = value if isinstance(value, list) else [value]
+        for item in items:
+            if isinstance(item, dict):
+                item = item.get("url") or item.get("src") or item.get("dataUrl") or ""
+            ref = str(item or "").strip()
+            if not ref or ref in out:
+                continue
+            if ref.startswith(("data:image/", "http://", "https://", "/")) or re.search(
+                    r"\.(?:png|jpe?g|webp|gif|bmp)(?:[?#]|$)", ref, re.IGNORECASE):
+                out.append(ref)
+    return out
+
+
 def _build_node(raw: Dict[str, Any], node_id: str, token: str, label: str, ordinal: int,
-                depth: int, parent: Optional[PaperNode], choice: str) -> PaperNode:
+                depth: int, parent: Optional[PaperNode], choice: str, lang: str = "en") -> PaperNode:
     options = [_text(o) for o in (raw.get("options") or []) if o is not None]
     parts_raw = [p for p in (raw.get("parts") or []) if isinstance(p, dict)]
     ntype = normalize_type(raw.get("type"), has_options=len([o for o in options if o]) > 1)
@@ -383,6 +528,7 @@ def _build_node(raw: Dict[str, Any], node_id: str, token: str, label: str, ordin
         match_headers=(str(headers[0]), str(headers[1])) if headers and len(headers) == 2 else ("Column A", "Column B"),
         word_limit=_text(raw.get("wordLimit")),
         has_diagram=bool(raw.get("hasDiagram")) or ntype == "diagram",
+        figures=_image_refs(raw.get("figures"), raw.get("figure"), raw.get("diagramUrl"), raw.get("diagramDataUrl")),
         numbering=numbering,
         attempt_any=int(attempt_any) if attempt_any else None,
         answer=_parse_answer(raw.get("answer")),
@@ -390,21 +536,23 @@ def _build_node(raw: Dict[str, Any], node_id: str, token: str, label: str, ordin
         ordinal=ordinal,
         depth=depth,
         choice=choice,
+        lang=lang,
     )
 
     for i, part in enumerate(parts_raw):
-        tok, printed = part_token(i, numbering)
+        tok, printed = part_token(i, numbering, lang)
         given = _text(part.get("label"))
         if given:
             gtok = _label_token(given)
             # Keep a printed label only when it is a real label (a / ii / 3), never a word.
             if re.fullmatch(r"[a-z]|[ivx]{1,5}|\d{1,2}", gtok) and all(c.token != gtok for c in node.children):
                 tok, printed = gtok, (given if given.startswith("(") else f"({given.strip('.)')})")
-        node.children.append(_build_node(part, f"{node_id}.{tok}", tok, printed, i + 1, depth + 1, node, choice))
+        node.children.append(_build_node(part, f"{node_id}.{tok}", tok, printed, i + 1, depth + 1, node, choice, lang))
 
     alt = raw.get("or") or raw.get("orQuestion") or raw.get("alternative")
     if isinstance(alt, dict) and choice == "main":
-        node.alternative = _build_node(alt, f"{node_id}.or", "or", f"{label} OR", ordinal, depth, parent, "or")
+        or_word = "أو" if lang == "ar" else "OR"
+        node.alternative = _build_node(alt, f"{node_id}.or", "or", f"{label} {or_word}", ordinal, depth, parent, "or", lang)
 
     if node.children:
         node.marks = computed_marks(node)
@@ -424,6 +572,7 @@ def parse_paper(data: Any) -> List[PaperNode]:
     if not isinstance(questions, list) or not questions:
         raise ValueError("paper has no questions")
 
+    lang = paper_language(data.get("language"))
     roots: List[PaperNode] = []
     used: set = set()
     for i, q in enumerate(questions):
@@ -438,7 +587,7 @@ def parse_paper(data: Any) -> List[PaperNode]:
             while number in used:
                 number += 1
         used.add(number)
-        roots.append(_build_node(q, f"Q.{number}", str(number), str(number), number, 0, None, "main"))
+        roots.append(_build_node(q, f"Q.{number}", str(number), str(number), number, 0, None, "main", lang))
     if not roots:
         raise ValueError("paper has no questions")
     for order, node in enumerate(n for root in roots for n in walk(root)):
@@ -454,6 +603,18 @@ def _letter(i: int) -> str:
     return chr(97 + i)
 
 
+def option_label(node: PaperNode, i: int) -> str:
+    """An option as the paper prints it: "(b)", or "(ب)" on an Arabic paper."""
+    if node.lang == "ar" and i < len(ARABIC_LABEL_LETTERS):
+        return f"({ARABIC_LABEL_LETTERS[i]})"
+    return f"({_letter(i)})"
+
+
+def assertion_reason_options(node: PaperNode) -> List[str]:
+    """The four fixed Assertion–Reason choices, in the paper's language."""
+    return ASSERTION_REASON_OPTIONS_AR if node.lang == "ar" else ASSERTION_REASON_OPTIONS
+
+
 def question_text(node: PaperNode, with_parent: bool = True) -> str:
     """The question as the student read it: the parent instruction(s), then this part."""
     bits: List[str] = []
@@ -463,25 +624,81 @@ def question_text(node: PaperNode, with_parent: bool = True) -> str:
         bits.append(node.text)
     if node.word_limit:
         bits.append(f"({node.word_limit})")
+    ar = node.lang == "ar"
     if node.type == "assertion_reason":
         if node.assertion:
-            bits.append(f"Assertion (A): {node.assertion}")
+            bits.append(f"{'الادعاء (أ)' if ar else 'Assertion (A)'}: {node.assertion}")
         if node.reason:
-            bits.append(f"Reason (R): {node.reason}")
-        bits.append(" ".join(f"({_letter(i)}) {o}" for i, o in enumerate(ASSERTION_REASON_OPTIONS)))
+            bits.append(f"{'السبب (ر)' if ar else 'Reason (R)'}: {node.reason}")
+        bits.append(" ".join(f"{option_label(node, i)} {o}" for i, o in enumerate(assertion_reason_options(node))))
     if node.type == "mcq" and node.options:
-        bits.append(" ".join(f"({_letter(i)}) {o}" for i, o in enumerate(node.options)))
+        bits.append(" ".join(f"{option_label(node, i)} {o}" for i, o in enumerate(node.options)))
     if node.type == "match" and (node.match_left or node.match_right):
         a, b = node.match_headers
         bits.append(f"{a}: " + ", ".join(f"{i + 1}. {x}" for i, x in enumerate(node.match_left)))
-        bits.append(f"{b}: " + ", ".join(f"{_letter(i)}. {x}" for i, x in enumerate(node.match_right)))
-    if node.type == "true_false" and "true" not in node.text.lower():
-        bits.append("(State True or False)")
+        bits.append(f"{b}: " + ", ".join(f"{option_label(node, i).strip('()')}. {x}" for i, x in enumerate(node.match_right)))
+    if node.type == "true_false":
+        if ar and not re.search(r"صح|خطأ|خطا", node.text):
+            bits.append("(صح أم خطأ)")
+        elif not ar and "true" not in node.text.lower():
+            bits.append("(State True or False)")
     return re.sub(r"\s+", " ", " ".join(b for b in bits if b)).strip()
 
 
-def context_text(node: PaperNode, limit: int = 1500) -> str:
-    """The reading passage / case of the comprehension or case study a part belongs to."""
+@dataclass
+class Guidance:
+    """How the teacher wants a part marked: its own key's guidance plus what was written for
+    the whole question (on its parents). `scope` says where each scheme / note came from."""
+    schemes: List[Tuple[str, str]] = field(default_factory=list)   # (scope, text)
+    notes: List[Tuple[str, str]] = field(default_factory=list)     # (scope, text)
+    keywords: List[str] = field(default_factory=list)              # this part's own keywords
+    shared_keywords: List[str] = field(default_factory=list)       # written for the whole question
+    diagrams: List[str] = field(default_factory=list)              # reference diagrams (own first)
+
+    @property
+    def own_scheme(self) -> str:
+        return next((text for scope, text in self.schemes if scope == "part"), "")
+
+    def is_empty(self) -> bool:
+        return not (self.schemes or self.notes or self.keywords or self.shared_keywords or self.diagrams)
+
+
+def inherited_guidance(node: PaperNode) -> Guidance:
+    """The part's own marking scheme, notes, keywords and reference diagrams, then those the
+    teacher wrote for the whole question (its parents, nearest first)."""
+    g = Guidance()
+    own = node.answer
+    if own.marking_scheme.strip():
+        g.schemes.append(("part", own.marking_scheme.strip()))
+    if own.notes.strip():
+        g.notes.append(("part", own.notes.strip()))
+    g.keywords = list(own.keywords)
+    g.diagrams = list(own.diagrams)
+    for anc in reversed(node.ancestors()):
+        key = anc.answer
+        scope = f"question {anc.path_label}"
+        if key.marking_scheme.strip():
+            g.schemes.append((scope, key.marking_scheme.strip()))
+        if key.notes.strip():
+            g.notes.append((scope, key.notes.strip()))
+        g.shared_keywords.extend(k for k in key.keywords if k not in g.keywords and k not in g.shared_keywords)
+        g.diagrams.extend(d for d in key.diagrams if d not in g.diagrams)
+    return g
+
+
+def question_figures(node: PaperNode) -> List[str]:
+    """The figure(s) printed with the part, or with the question it belongs to."""
+    out = list(node.figures)
+    for anc in reversed(node.ancestors()):
+        out.extend(f for f in anc.figures if f not in out)
+    return out
+
+
+def context_text(node: PaperNode, limit: int = 6000) -> str:
+    """The reading passage / case of the comprehension or case study a part belongs to.
+
+    6000 characters: an unseen passage is often 3000–4000, and its last paragraph is
+    where many answers are (the old 1500 cut it off)."""
     for anc in reversed(node.ancestors()):
         if anc.passage:
             title = f'"{anc.passage_title}": ' if anc.passage_title else ""
@@ -496,25 +713,27 @@ def model_answer_text(node: PaperNode) -> str:
     """The node's model answer as one readable text (what the evaluator compares with)."""
     key = node.answer
     bits: List[str] = []
+    ar = node.lang == "ar"
+    correct_word = "الإجابة الصحيحة" if ar else "Correct option"
     if node.type == "mcq" and key.correct_option is not None:
         opt = node.options[key.correct_option] if key.correct_option < len(node.options) else ""
-        bits.append(f"Correct option: ({_letter(key.correct_option)}) {opt}".strip())
+        bits.append(f"{correct_word}: {option_label(node, key.correct_option)} {opt}".strip())
     elif node.type == "assertion_reason" and key.correct_option is not None and key.correct_option < 4:
-        bits.append(f"Correct option: ({_letter(key.correct_option)}) {ASSERTION_REASON_OPTIONS[key.correct_option]}")
+        bits.append(f"{correct_word}: {option_label(node, key.correct_option)} {assertion_reason_options(node)[key.correct_option]}")
     elif node.type == "true_false" and key.true_false is not None:
-        bits.append("True" if key.true_false else "False")
+        bits.append(true_false_word(node, key.true_false))
     elif node.type == "match" and any(v is not None for v in key.match_key):
         pairs = []
         for row, col in enumerate(key.match_key):
             if col is None:
                 continue
             right = node.match_right[col] if col < len(node.match_right) else ""
-            pairs.append(f"{row + 1} → ({_letter(col)}) {right}".strip())
+            pairs.append(f"{row + 1} {'←' if ar else '→'} {option_label(node, col)} {right}".strip())
         bits.append("; ".join(pairs))
     if key.text and _norm(key.text) not in {_norm(b) for b in bits}:
         bits.append(key.text)
     if key.accepted:
-        bits.append("Also accept: " + " / ".join(key.accepted))
+        bits.append(("يُقبل أيضًا: " if ar else "Also accept: ") + " / ".join(key.accepted))
     return re.sub(r"\s+", " ", " ".join(bits)).strip()
 
 
@@ -523,8 +742,9 @@ def model_answer_text(node: PaperNode) -> str:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 PAGE_MARKER_RE = re.compile(r"^\[\[PAGE:(\d+)\]\]$")
-# Devanagari and Bengali digits → ASCII (question numbers are often written in them).
-INDIC_DIGITS = str.maketrans("०१२३४५६७८९০১২৩৪৫৬৭৮৯", "01234567890123456789")
+# Devanagari, Bengali, Arabic (٠١٢) and Persian / Urdu (۰۱۲) digits → ASCII (question numbers
+# are often written in them).
+INDIC_DIGITS = str.maketrans("०१२३४५६७८९০১২৩৪৫৬৭৮৯٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "0123456789" * 4)
 _HTML_TAG_RE = re.compile(
     r"</?(?:br|p|div|span|b|strong|i|em|u|sup|sub|table|thead|tbody|tr|td|th|ul|ol|li|h[1-6]|center|font|mark)\b[^>]*>",
     re.IGNORECASE,
@@ -606,10 +826,17 @@ class AnswerSegment:
     explicit: bool = True      # a label was written for it
 
 
-_LEAD_WORD = r"(?:question|ques|que|qn|q|ans(?:wer)?|उत्तर|प्रश्न|प्र|উত্তর|প্রশ্ন)"
+_LEAD_WORD = (r"(?:question|ques|que|qn|q|ans(?:wer)?|उत्तर|प्रश्न|प्र|উত্তর|প্রশ্ন"
+              r"|السؤال|سؤال|الإجابة|الاجابة|إجابة|اجابة|الجواب|جواب)")
+# Arabic one-letter abbreviations, written right against the number: "س3" (سؤال), "ج3" (جواب).
+# Never with a separator: "ج- 5 سم" is part (ج), not the answer to question 5.
+_AR_LEAD_LETTER = r"(?:س|ج)"
 # The number a line starts with, with the word before it (if any) captured separately.
-_MAIN_RE = re.compile(rf"^\s*(?:(?P<lead>{_LEAD_WORD})\s*[.:\-]?\s*)?(?P<num>\d{{1,3}})(?!\d)", re.IGNORECASE)
-_OR_WORD = r"(?:or|अथवा)"
+_MAIN_RE = re.compile(
+    rf"^\s*(?:(?P<lead>{_LEAD_WORD})\s*[.:\-]?\s*|(?P<lead2>{_AR_LEAD_LETTER}) ?)?(?P<num>\d{{1,3}})(?!\d)",
+    re.IGNORECASE,
+)
+_OR_WORD = r"(?:or|अथवा|أو|او)"
 _OR_LINE_RE = re.compile(rf"^\s*[(\[]?\s*{_OR_WORD}\s*[)\]]?\s*[.:\-]?\s*$", re.IGNORECASE)
 # One part label at the start of a text: "(a)", "(ii)", "a)", "ii.", "b:", "(A)".
 _SUB_RE = re.compile(r"^\s*(?:\(\s*(?P<p>[a-zA-Z]{1,5}|\d{1,2})\s*\)|(?P<b>[a-zA-Z]{1,5}|\d{1,2})\s*[).:](?=\s|$|\())\s*")
@@ -628,13 +855,17 @@ def _child_for_token(parent: PaperNode, raw: str, strict: bool) -> Optional[Pape
     if not parent.children:
         return None
     tok = raw.lower()
+    if parent.lang == "ar" and parent.numbering == "roman" and not tok.isdigit():
+        # An Arabic paper prints these parts (1) (2) (3): a letter here ("i" from ط, "v" from ت)
+        # is an Arabic part letter of a question higher up, never a Roman numeral.
+        return None
     for c in parent.children:
         if c.token == tok:
             return c
     ordinal: Optional[int] = None
     numbering = parent.numbering
-    if tok.isdigit() and numbering == "numeric":
-        ordinal = int(tok)
+    if tok.isdigit() and (numbering == "numeric" or (numbering == "roman" and parent.lang == "ar")):
+        ordinal = int(tok)   # an Arabic paper prints its Roman-numbered parts (1) (2) (3)
     elif numbering == "roman" and _is_roman(tok):
         ordinal = ROMAN_INDEX[tok] + 1
     elif numbering in ("alpha", "upper") and len(tok) == 1 and tok.isalpha():
@@ -652,12 +883,17 @@ def _child_for_token(parent: PaperNode, raw: str, strict: bool) -> Optional[Pape
 
 
 def _words(text: str) -> set:
-    return {w.lower() for w in re.findall(r"[^\W\d_]{3,}", text or "", re.UNICODE)} - _STOP
+    return {w.lower() for w in re.findall(r"[^\W\d_]{3,}", fold_arabic(text or ""), re.UNICODE)} - _STOP
 
 
 _STOP = {"the", "and", "for", "are", "was", "with", "that", "this", "from", "what", "which", "how",
          "answer", "question", "marks", "explain", "write", "give", "following", "any", "two", "three",
-         "its", "has", "have", "will", "can", "into", "also", "they", "their", "there", "these", "those"}
+         "its", "has", "have", "will", "can", "into", "also", "they", "their", "there", "these", "those",
+         # Arabic (folded: ة → ه, one alef)
+         "التي", "الذي", "الذين", "هذا", "هذه", "ذلك", "تلك", "على", "الي", "الى", "عن", "من", "في", "مع",
+         "كان", "كانت", "يكون", "هو", "هي", "هم", "ما", "ماذا", "كيف", "لماذا", "متي", "اين", "اجب", "اشرح",
+         "اكتب", "اذكر", "السوال", "سوال", "الاجابه", "اجابه", "درجه", "الدرجه", "التاليه", "يلي", "مما", "بين",
+         "عند", "بعد", "قبل", "كل", "او", "ثم", "لكن", "ايضا", "غير", "قد", "لقد", "انه", "انها", "ان", "الا"}
 
 
 def _overlap(node: PaperNode, text: str) -> float:
@@ -769,7 +1005,7 @@ def _parse_reference(line: str, reader: _Reader, peek: str = "") -> Tuple[Option
     m = _MAIN_RE.match(s)
     if m and int(m.group("num")) in reader.by_number:
         number = int(m.group("num"))
-        lead = m.group("lead")
+        lead = m.group("lead") or m.group("lead2")
         after = s[m.end():]
         root = reader.by_number[number]
         sep = re.match(r"^\s*[.):\-](?!\d)\s*", after)
@@ -823,15 +1059,18 @@ def _parse_reference(line: str, reader: _Reader, peek: str = "") -> Tuple[Option
     return None, s, False
 
 
-def _split_inline(start: PaperNode, rest: str) -> List[Tuple[PaperNode, str]]:
+def _split_inline(start: PaperNode, rest: str, shown: Optional[str] = None) -> List[Tuple[PaperNode, str]]:
     """"(a) mitochondria (b) ribosome" on one line → one piece per part.
 
     Splits only at labels of real parts that come LATER in the paper than the current
     piece, and only after some answer text — so "(a) (b)" (an MCQ answer right after its
-    label) or a list inside an answer is not cut up."""
-    labels = list(re.finditer(r"(?:(?<=\s)|(?<=;)|(?<=,)|^)(\(\s*[a-zA-Z]{1,5}\s*\)|[a-zA-Z]{1,5}\))\s*", rest))
+    label) or a list inside an answer is not cut up. `rest` is read for labels; the pieces are
+    cut from `shown` (the student's own text, with Arabic labels) when it lines up with it."""
+    if shown is None or len(shown) != len(rest):
+        shown = rest
+    labels = list(re.finditer(r"(?:(?<=\s)|(?<=;)|(?<=,)|(?<=،)|^)(\(\s*[a-zA-Z]{1,5}\s*\)|[a-zA-Z]{1,5}\))\s*", rest))
     if not labels:
-        return [(start, rest)]
+        return [(start, shown)]
     pieces: List[Tuple[PaperNode, str]] = []
     current = start
     piece_start = 0
@@ -840,7 +1079,7 @@ def _split_inline(start: PaperNode, rest: str) -> List[Tuple[PaperNode, str]]:
         side_root = side_root.parent
     for m in labels:
         tok = _label_token(m.group(1))
-        body = rest[piece_start:m.start()].strip(" ;,")
+        body = rest[piece_start:m.start()].strip(" ;,،")
         if not body:
             continue
         # The label means a part next to (or inside) the current one, strictly numbered.
@@ -854,10 +1093,10 @@ def _split_inline(start: PaperNode, rest: str) -> List[Tuple[PaperNode, str]]:
         if current.is_leaf and current.type in ("mcq", "assertion_reason") and len(tok) == 1 \
                 and read_option_choice(current, body) is None:
             continue   # "(a) the answer is (b)": that letter is the option chosen
-        pieces.append((current, body))
+        pieces.append((current, shown[piece_start:m.start()].strip(" ;,،")))
         current = target
         piece_start = m.end()
-    pieces.append((current, rest[piece_start:].strip(" ;,")))
+    pieces.append((current, shown[piece_start:].strip(" ;,،")))
     return [(n, t) for n, t in pieces if t or n is current]
 
 
@@ -870,7 +1109,7 @@ def _is_option_line(node: PaperNode, line: str) -> bool:
     if len(tok) != 1 or not tok.isalpha():
         return False
     idx = ord(tok.lower()) - 97
-    options = node.options if node.type == "mcq" and node.options else ASSERTION_REASON_OPTIONS
+    options = node.options if node.type == "mcq" and node.options else assertion_reason_options(node)
     if idx >= len(options):
         return False
     rest = line[m.end():].strip()
@@ -911,10 +1150,16 @@ def segment_answers(roots: Sequence[PaperNode], text: str) -> List[AnswerSegment
             if buf:
                 buf.append("")
             continue
-        if re.match(r"^section\s*[-:]?\s*[a-z]\b", stripped, re.IGNORECASE) and len(stripped) < 40:
+        if (re.match(r"^section\s*[-:]?\s*[a-z]\b", stripped, re.IGNORECASE)
+                or re.match(r"^القسم\s+\S+", stripped)) and len(stripped) < 40:
             continue
+        # Read with Arabic labels / ordinals in the Latin form the reader knows; the answer text
+        # kept is the student's own.
+        parsed = _arabic_line_for_parsing(stripped)
         peek = next((l.strip() for l in lines[i + 1:i + 4] if l.strip() and not PAGE_MARKER_RE.match(l.strip())), "")
-        node, rest, saw_or = _parse_reference(stripped, reader, peek)
+        node, rest, saw_or = _parse_reference(parsed, reader, _arabic_line_for_parsing(peek))
+        # The same tail in the student's own writing (labels keep their length, so it lines up).
+        shown_rest = stripped[len(stripped) - len(rest):] if len(parsed) == len(stripped) and rest else rest
         if saw_or and node is None:
             if reader.switch_to_or():
                 flush(i - 1)
@@ -924,12 +1169,12 @@ def segment_answers(roots: Sequence[PaperNode], text: str) -> List[AnswerSegment
             # An option letter right after an objective part that has no answer yet is that
             # part's answer ("5 (a)" then "(b) Ribosome" for an MCQ), not the next part.
             if (cur is not None and cur.is_leaf and cur.type in ("mcq", "assertion_reason")
-                    and not "\n".join(buf).strip() and not _MAIN_RE.match(stripped) and _is_option_line(cur, stripped)):
+                    and not "\n".join(buf).strip() and not _MAIN_RE.match(parsed) and _is_option_line(cur, parsed)):
                 buf.append(stripped)
                 reader.node = cur
                 continue
             flush(i - 1)
-            pieces = _split_inline(node, rest)
+            pieces = _split_inline(node, rest, shown_rest)
             for k, (piece_node, piece_text) in enumerate(pieces):
                 if k < len(pieces) - 1:
                     segments.append(AnswerSegment(piece_node.id, piece_text, i, i, page, True))
@@ -1033,7 +1278,8 @@ def apply_key_text(roots: Sequence[PaperNode], key_text: str, overwrite: bool = 
         node = index.get(node_id)
         if node is None or not node.is_leaf:
             continue
-        text = re.sub(r"^\s*(?:expected\s+answer|model\s+answer|answer|ans|उत्तर)\s*[:.\-]\s*", "", text, flags=re.IGNORECASE).strip()
+        text = re.sub(r"^\s*(?:expected\s+answer|model\s+answer|answer|ans|उत्तर|الإجابة النموذجية|الاجابة النموذجية"
+                      r"|الإجابة|الاجابة|إجابة|اجابة|الجواب|جواب)\s*[:.\-]\s*|^\s*ج\s*:\s*", "", text, flags=re.IGNORECASE).strip()
         if not text or (not node.answer.is_empty() and not overwrite):
             continue
         node.answer.text = text
@@ -1072,7 +1318,7 @@ class ObjectiveGrade:
 
 
 def _norm(text: str) -> str:
-    text = unicodedata.normalize("NFKC", text or "").lower()
+    text = fold_arabic(unicodedata.normalize("NFKC", text or "")).lower()
     text = re.sub(r"[^\w\s]", " ", text)
     return re.sub(r"\s+", " ", text).strip()
 
@@ -1084,8 +1330,19 @@ def _similar(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
 
 
+_ANSWER_WORD_RE = re.compile(
+    r"^\s*(?:ans(?:wer)?|उत्तर|correct\s+option|option"
+    r"|الإجابة الصحيحة|الاجابة الصحيحة|الخيار الصحيح|الإجابة|الاجابة|إجابة|اجابة|الجواب|جواب|الخيار|خيار)"
+    r"(?=[\s:.\-(]|$)\s*[:.\-]?\s*"   # a whole word: "answering" keeps its letters
+    r"|^\s*ج\s*:\s*",                    # "ج:" (جواب); a bare "ج" is option (ج), "جذر" a word
+    re.IGNORECASE,
+)
+
+
 def _strip_answer_label(text: str) -> str:
-    return re.sub(r"^\s*(?:ans(?:wer)?|उत्तर|correct\s+option|option)\s*[:.\-]?\s*", "", text or "", flags=re.IGNORECASE).strip()
+    """The answer without its "Ans:" / "الإجابة:" label, digits in ASCII, Arabic labels in Latin."""
+    s = _ANSWER_WORD_RE.sub("", (text or "").translate(INDIC_DIGITS))
+    return latinize_labels(s).strip()
 
 
 def read_option_choice(node: PaperNode, text: str) -> Optional[int]:
@@ -1102,12 +1359,14 @@ def read_option_choice(node: PaperNode, text: str) -> Optional[int]:
         if 0 <= idx < n_opts and idx not in picked:
             picked.append(idx)
 
-    for m in re.finditer(r"\(\s*([a-hA-H])\s*\)", s[:80]):
+    # Any letter: add() keeps only this question's options ("(i)" on a four-option question is not
+    # one), so an Arabic paper's options after the eighth — (ط) (ي) (ك) → (i) (j) (k) — are read too.
+    for m in re.finditer(r"\(\s*([a-zA-Z])\s*\)", s[:80]):
         add(m.group(1))
-    for m in re.finditer(r"\boption\s*[:\-]?\s*([a-hA-H])\b", s[:80], re.IGNORECASE):
+    for m in re.finditer(r"\boption\s*[:\-]?\s*([a-zA-Z])\b", s[:80], re.IGNORECASE):
         add(m.group(1))
     if not picked:
-        lead = re.match(r"^\s*([a-hA-H])\s*(?:[).:]|$)", s)
+        lead = re.match(r"^\s*([a-zA-Z])\s*(?:[).:]|$)", s)
         if lead and (len(s.strip()) <= 2 or lead.group(0).strip()[-1:] in ").:"):
             add(lead.group(1))
     if not picked:
@@ -1116,11 +1375,18 @@ def read_option_choice(node: PaperNode, text: str) -> Optional[int]:
                 if idx < n_opts:
                     picked.append(idx)
                 break
+    if not picked:
+        # An Arabic letter on its own ("ب", "ب- الماء"); bracketed ones were turned into Latin above.
+        for ch, idx in ARABIC_OPTION_LETTERS.items():
+            if re.match(rf"^\s*{ch}ـ?\s*(?:[.:\-–]|\s|$)", s):
+                if idx < n_opts:
+                    picked.append(idx)
+                break
     if len(picked) == 1:
         return picked[0]
     if len(picked) > 1:
         return None
-    options = node.options if node.type == "mcq" else ASSERTION_REASON_OPTIONS
+    options = node.options if node.type == "mcq" else assertion_reason_options(node)
     if not options:
         return None
     ns = _norm(s)
@@ -1134,8 +1400,23 @@ def read_option_choice(node: PaperNode, text: str) -> Optional[int]:
     return None
 
 
-_TF_EXPLICIT = re.compile(r"(?<![\w'])(true|false|t|f|सत्य|असत्य|सही|गलत|ग़लत|मिथ्या|সত্য|অসত্য|মিথ্যা|ভুল)(?![\w'])", re.IGNORECASE)
-_TF_TRUE = {"true", "t", "सत्य", "सही", "সত্য"}
+_TF_EXPLICIT = re.compile(
+    r"(?<![\w'])(true|false|t|f|सत्य|असत्य|सही|गलत|ग़लत|मिथ्या|সত্য|অসত্য|মিথ্যা|ভুল"
+    r"|صحيحة|صحيحه|صحيح|صح|صواب|خاطئة|خاطئه|خاطئ|خطأ|خطا|غلط)(?![\w'])",
+    re.IGNORECASE,
+)
+_TF_TRUE = {"true", "t", "सत्य", "सही", "সত্য", "صحيحة", "صحيحه", "صحيح", "صح", "صواب"}
+# "غير صحيحة" / "ليست صحيحة" (not correct) is False.
+_TF_AR_NOT_TRUE = re.compile(r"(?<![\w'])(?:غير|ليس|ليست)\s+(?:صحيحة|صحيحه|صحيح|صح)(?![\w'])")
+# A tick or a cross, as Arabic (and many other) students mark True / False.
+_TF_MARKS = {"✓": True, "✔": True, "☑": True, "√": True, "✗": False, "✘": False, "☒": False, "×": False}
+
+
+def true_false_word(node: PaperNode, value: bool) -> str:
+    """True / False as the paper says it: "صح" / "خطأ" on an Arabic paper."""
+    if node.lang == "ar":
+        return "صح" if value else "خطأ"
+    return "True" if value else "False"
 
 
 def read_true_false(text: str) -> Optional[bool]:
@@ -1144,6 +1425,11 @@ def read_true_false(text: str) -> Optional[bool]:
     s = _strip_answer_label(text)
     if not s:
         return None
+    mark = re.sub(r"[\s()\[\].:،\-]", "", s)
+    if mark in _TF_MARKS:
+        return _TF_MARKS[mark]
+    if _TF_AR_NOT_TRUE.search(s):
+        return False
     m = _TF_EXPLICIT.search(s)
     if m:
         return m.group(1).lower() in _TF_TRUE
@@ -1168,6 +1454,8 @@ def _left_index(node: PaperNode, raw: str) -> Optional[int]:
 def _right_index(node: PaperNode, raw: str) -> Optional[int]:
     tok = raw.strip("().").lower()
     n = len(node.match_right)
+    if tok in _AR_TO_LATIN:
+        tok = _AR_TO_LATIN[tok]
     if len(tok) == 1 and tok.isalpha():
         i = ord(tok) - 97
     elif tok.isdigit():
@@ -1181,7 +1469,8 @@ def read_match_pairs(node: PaperNode, text: str) -> Dict[int, int]:
     """{left row: right row} from "1-c, 2-a", "(i) → (b)", "1. c", "A-3" or "Lion – Forest"."""
     s = _strip_answer_label(text)
     pairs: Dict[int, int] = {}
-    for m in re.finditer(r"\(?\b(\d{1,2}|[ivx]{1,5}|[a-hA-H])\b\)?\s*(?:[-–—=:→>]+|\.)\s*\(?\b(\d{1,2}|[a-hA-H]|[ivx]{1,5})\b\)?(?![a-zA-Z])", s):
+    tok = rf"\d{{1,2}}|[ivx]{{1,5}}|[a-hA-H]|{_AR_LETTER}"
+    for m in re.finditer(rf"\(?\b({tok})\b\)?\s*(?:[-–—=:→←<>]+|\.)\s*\(?\b({tok})\b\)?(?![a-zA-Z])", s):
         a, b = m.group(1), m.group(2)
         li, ri = _left_index(node, a), _right_index(node, b)
         if li is None or ri is None:
@@ -1192,8 +1481,8 @@ def read_match_pairs(node: PaperNode, text: str) -> Dict[int, int]:
             pairs[li] = ri
     if not node.match_left or len(pairs) >= (len(node.match_left) + 1) // 2:
         return pairs
-    for chunk in re.split(r"[\n;,]+", s):   # item text: "Lion – Forest"
-        bits = re.split(r"\s*(?:[-–—=:→>]+)\s*", chunk.strip(), maxsplit=1)
+    for chunk in re.split(r"[\n;,،؛]+", s):   # item text: "Lion – Forest"
+        bits = re.split(r"\s*(?:[-–—=:→←<>]+)\s*", chunk.strip(), maxsplit=1)
         if len(bits) != 2 or not bits[0] or not bits[1] or not node.match_right:
             continue
         ls = [_similar(bits[0], x) for x in node.match_left]
@@ -1211,12 +1500,12 @@ def _blank_count(node: PaperNode) -> int:
 
 def _split_items(text: str) -> List[str]:
     s = _strip_answer_label(text)
-    parts = re.split(r"\s*(?:[;\n]|,(?!\d)|\(\s*(?:[ivx]{1,4}|[a-h]|\d)\s*\)|(?<!\w)(?:[ivx]{1,4}|[a-h]|\d)\))\s*", s)
+    parts = re.split(r"\s*(?:[;\n؛]|[,،](?!\d)|\(\s*(?:[ivx]{1,4}|[a-h]|\d)\s*\)|(?<!\w)(?:[ivx]{1,4}|[a-h]|\d)\))\s*", s)
     return [p.strip(" .") for p in parts if p and p.strip(" .")]
 
 
 def _blank_matches(student: str, expected: str) -> bool:
-    alternatives = [a.strip() for a in re.split(r"\s*/\s*|\s+or\s+|\s+अथवा\s+", expected) if a.strip()]
+    alternatives = [a.strip() for a in re.split(r"\s*/\s*|\s+or\s+|\s+अथवा\s+|\s+أو\s+|\s+او\s+", expected) if a.strip()]
     st = _norm(student)
     for alt in alternatives or [expected]:
         a = _norm(alt)
@@ -1227,6 +1516,48 @@ def _blank_matches(student: str, expected: str) -> bool:
         if len(st.split()) <= max(4, len(a.split()) + 2) and _similar(st, a) >= 0.85:
             return True
     return False
+
+
+# What rule-marked answers say, in the paper's language (an Arabic paper's students and teachers read Arabic).
+_RULE_TEXT = {
+    "en": {
+        "chose": "Chose {chosen}; the correct option is {right}.",
+        "option_ok": "Correct option.",
+        "option_wrong": "Incorrect option. The correct answer is {right}.",
+        "tf_reason": "Answered {said}; the statement is {expected}.",
+        "tf_ok": "Correct.",
+        "tf_wrong": "Incorrect. The statement is {expected}.",
+        "match_reason": "{right} of {total} pairs matched correctly.",
+        "match_all": "All pairs matched correctly.",
+        "match_some": "{right} of {total} pairs are correct.",
+        "blank_reason": "The blank is filled with the expected answer.",
+        "blank_ok": "Correct.",
+        "blanks_reason": "{right} of {total} blanks filled correctly.",
+        "blanks_all": "All blanks are correct.",
+        "blanks_some": "{right} of {total} blanks are correct.",
+    },
+    "ar": {
+        "chose": "اختار الطالب {chosen}؛ والإجابة الصحيحة {right}.",
+        "option_ok": "إجابة صحيحة.",
+        "option_wrong": "إجابة غير صحيحة. الإجابة الصحيحة هي {right}.",
+        "tf_reason": "أجاب الطالب «{said}»؛ والعبارة {expected}.",
+        "tf_ok": "إجابة صحيحة.",
+        "tf_wrong": "إجابة غير صحيحة. العبارة {expected}.",
+        "match_reason": "{right} من {total} أزواج صحيحة.",
+        "match_all": "جميع الأزواج صحيحة.",
+        "match_some": "{right} من {total} أزواج صحيحة.",
+        "blank_reason": "مُلئ الفراغ بالإجابة المطلوبة.",
+        "blank_ok": "إجابة صحيحة.",
+        "blanks_reason": "{right} من {total} فراغات صحيحة.",
+        "blanks_all": "جميع الفراغات صحيحة.",
+        "blanks_some": "{right} من {total} فراغات صحيحة.",
+    },
+}
+
+
+def rule_text(node: PaperNode, key: str, **values: Any) -> str:
+    """A rule-marked answer's reasoning / feedback, in the paper's language."""
+    return _RULE_TEXT["ar" if node.lang == "ar" else "en"][key].format(**values)
 
 
 def grade_objective(node: PaperNode, student_answer: str) -> Optional[ObjectiveGrade]:
@@ -1243,11 +1574,11 @@ def grade_objective(node: PaperNode, student_answer: str) -> Optional[ObjectiveG
         if choice is None:
             return None
         correct = choice == key.correct_option
-        right = f"({_letter(key.correct_option)})"
+        right = option_label(node, key.correct_option)
         return ObjectiveGrade(
             score=marks if correct else 0.0, max_marks=marks, method=f"rule_{node.type}",
-            reasoning=f"Chose ({_letter(choice)}); the correct option is {right}.",
-            feedback="Correct option." if correct else f"Incorrect option. The correct answer is {right}.",
+            reasoning=rule_text(node, "chose", chosen=option_label(node, choice), right=right),
+            feedback=rule_text(node, "option_ok") if correct else rule_text(node, "option_wrong", right=right),
         )
 
     if node.type == "true_false" and key.true_false is not None:
@@ -1259,11 +1590,11 @@ def grade_objective(node: PaperNode, student_answer: str) -> Optional[ObjectiveG
         if marks > 1 and len(ans.split()) > 2:
             return None
         correct = said == key.true_false
-        expected = "True" if key.true_false else "False"
+        expected = true_false_word(node, key.true_false)
         return ObjectiveGrade(
             score=marks if correct else 0.0, max_marks=marks, method="rule_true_false",
-            reasoning=f"Answered {'True' if said else 'False'}; the statement is {expected}.",
-            feedback="Correct." if correct else f"Incorrect. The statement is {expected}.",
+            reasoning=rule_text(node, "tf_reason", said=true_false_word(node, said), expected=expected),
+            feedback=rule_text(node, "tf_ok") if correct else rule_text(node, "tf_wrong", expected=expected),
         )
 
     if node.type == "match" and any(v is not None for v in key.match_key):
@@ -1274,8 +1605,8 @@ def grade_objective(node: PaperNode, student_answer: str) -> Optional[ObjectiveG
         right = sum(1 for i in rows if pairs.get(i) == key.match_key[i])
         return ObjectiveGrade(
             score=round(marks * right / len(rows), 2), max_marks=marks, method="rule_match",
-            reasoning=f"{right} of {len(rows)} pairs matched correctly.",
-            feedback="All pairs matched correctly." if right == len(rows) else f"{right} of {len(rows)} pairs are correct.",
+            reasoning=rule_text(node, "match_reason", right=right, total=len(rows)),
+            feedback=rule_text(node, "match_all") if right == len(rows) else rule_text(node, "match_some", right=right, total=len(rows)),
             confidence=0.9 if len(pairs) >= len(rows) else 0.75,
         )
 
@@ -1289,7 +1620,7 @@ def grade_objective(node: PaperNode, student_answer: str) -> Optional[ObjectiveG
         if len(expected) == 1:
             if _blank_matches(ans, expected[0]):
                 return ObjectiveGrade(score=marks, max_marks=marks, method="rule_blank",
-                                      reasoning="The blank is filled with the expected answer.", feedback="Correct.")
+                                      reasoning=rule_text(node, "blank_reason"), feedback=rule_text(node, "blank_ok"))
             return None   # a synonym or a spelling slip: the model decides
         got = _split_items(ans)
         right = sum(1 for i, exp in enumerate(expected) if i < len(got) and _blank_matches(got[i], exp))
@@ -1297,8 +1628,8 @@ def grade_objective(node: PaperNode, student_answer: str) -> Optional[ObjectiveG
             return None
         return ObjectiveGrade(
             score=round(marks * right / len(expected), 2), max_marks=marks, method="rule_blank",
-            reasoning=f"{right} of {len(expected)} blanks filled correctly.",
-            feedback="All blanks are correct." if right == len(expected) else f"{right} of {len(expected)} blanks are correct.",
+            reasoning=rule_text(node, "blanks_reason", right=right, total=len(expected)),
+            feedback=rule_text(node, "blanks_all") if right == len(expected) else rule_text(node, "blanks_some", right=right, total=len(expected)),
             confidence=0.85,
         )
     return None

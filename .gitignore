@@ -41,3 +41,6 @@ cloudflared_latest.exe
 Thumbs.db
 
 __temp_page_images__/
+
+# Local secrets (LangSmith key etc.) — never commit
+.env.local

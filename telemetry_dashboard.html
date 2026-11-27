@@ -1,0 +1,983 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ViaExam — OCR &amp; AI evaluation: tokens, time, cost</title>
+<!--
+  Served by pipeline6.py at GET /dashboard. Reads GET /telemetry/overview and /telemetry/runs/{id}.
+  No external scripts or fonts: works on a server without internet access.
+  When the server runs with INTERNAL_API_TOKEN, the page asks for it once (kept for this tab only).
+-->
+<style>
+  .viz-root {
+    color-scheme: light;
+    --page: #f9f9f7; --surface-1: #fcfcfb; --surface-2: #f3f2ee;
+    --text-primary: #0b0b0b; --text-secondary: #52514e; --text-muted: #898781;
+    --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11,11,11,0.10);
+    --series-1: #2a78d6;  /* blue   — reply (decoding) / text tokens */
+    --series-2: #eb6834;  /* orange — first token (prompt processing) / reply tokens */
+    --series-3: #1baf7a;  /* aqua   — image tokens / KV cache */
+    --idle: #c3c2b7;      /* waiting for the GPU (not a series hue: idle time) */
+    --good: #0ca30c; --warning: #fab219; --serious: #ec835a; --critical: #d03b3b;
+    --success-text: #006300; --critical-text: #b42323;
+    --row-hover: rgba(42,120,214,0.07); --selected: rgba(42,120,214,0.12);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) .viz-root {
+      color-scheme: dark;
+      --page: #0d0d0d; --surface-1: #1a1a19; --surface-2: #222220;
+      --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #898781;
+      --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
+      --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --idle: #4a4a46;
+      --success-text: #0ca30c; --critical-text: #e66767;
+      --row-hover: rgba(57,135,229,0.10); --selected: rgba(57,135,229,0.18);
+    }
+  }
+  :root[data-theme="dark"] .viz-root {
+    color-scheme: dark;
+    --page: #0d0d0d; --surface-1: #1a1a19; --surface-2: #222220;
+    --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #898781;
+    --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
+    --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --idle: #4a4a46;
+    --success-text: #0ca30c; --critical-text: #e66767;
+    --row-hover: rgba(57,135,229,0.10); --selected: rgba(57,135,229,0.18);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body.viz-root { background: var(--page); color: var(--text-primary);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; background: var(--page); border-bottom: 1px solid var(--border);
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 10px 20px; }
+  header h1 { font-size: 16px; margin: 0 8px 0 0; font-weight: 650; white-space: nowrap; }
+  header .pill { max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
+  .muted { color: var(--text-muted); } .secondary { color: var(--text-secondary); }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--surface-1); font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .spacer { flex: 1; }
+  button, select, input { font: inherit; color: inherit; background: var(--surface-1); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 10px; }
+  button { cursor: pointer; } button:hover { background: var(--surface-2); }
+  main { padding: 16px 20px 40px; display: grid; gap: 16px; max-width: 1500px; margin: 0 auto; }
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+  .card h2 { font-size: 13px; margin: 0 0 2px; font-weight: 650; }
+  .card .sub { font-size: 12px; color: var(--text-muted); margin: 0 0 10px; }
+  .grid-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+  .grid-runs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  @media (max-width: 1000px) { .grid-2 { grid-template-columns: minmax(0, 1fr); } }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: 10px; }
+  .tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+  .tile .label { font-size: 12px; color: var(--text-secondary); }
+  .tile .value { font-size: 22px; font-weight: 650; margin-top: 2px; }
+  .tile .note { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+  .tile.alert { border-color: var(--critical); }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+  th { font-weight: 600; color: var(--text-secondary); white-space: nowrap; position: sticky; top: 0; background: var(--surface-1); }
+  th.sortable { cursor: pointer; } th.sortable:hover { color: var(--text-primary); }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  tbody tr:hover { background: var(--row-hover); }
+  tr.selected { background: var(--selected) !important; }
+  tr.clickable { cursor: pointer; }
+  .scroll { max-height: 420px; overflow: auto; }
+  .scroll-sm { max-height: 260px; overflow: auto; }
+  .status { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .flag { color: var(--critical-text); font-weight: 600; }
+  .ok-text { color: var(--success-text); }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--text-secondary); margin: 0 0 8px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+  svg text { fill: var(--text-secondary); font-size: 11px; }
+  svg .tick { fill: var(--text-muted); font-variant-numeric: tabular-nums; }
+  svg .gridline { stroke: var(--grid); stroke-width: 1; }
+  svg .baseline { stroke: var(--axis); stroke-width: 1; }
+  svg .hit { fill: transparent; }
+  svg .hit:hover { fill: var(--row-hover); }
+  #tooltip { position: fixed; pointer-events: none; z-index: 20; display: none; max-width: 340px;
+    background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.18); }
+  #tooltip b { font-weight: 650; } #tooltip .row { display: flex; justify-content: space-between; gap: 14px; }
+  #tooltip .row span:last-child { font-variant-numeric: tabular-nums; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 3px 14px; font-size: 12.5px; }
+  .kv div:nth-child(odd) { color: var(--text-secondary); }
+  .bar-track { height: 14px; border-radius: 4px; background: var(--surface-2); display: flex; gap: 2px; overflow: hidden; }
+  .bar-track > div { height: 100%; }
+  .problems li { color: var(--critical-text); }
+  details summary { cursor: pointer; color: var(--text-secondary); }
+  pre { white-space: pre-wrap; word-break: break-word; background: var(--surface-2); padding: 8px; border-radius: 6px;
+    font-size: 12px; max-height: 260px; overflow: auto; margin: 6px 0; }
+  .banner { padding: 10px 14px; border-radius: 8px; border: 1px solid var(--critical); }
+  .empty { color: var(--text-muted); padding: 20px 0; text-align: center; }
+  nav.tabs { display: flex; gap: 4px; padding: 8px 20px 0; max-width: 1500px; margin: 0 auto; }
+  nav.tabs button { border: 1px solid transparent; border-bottom: none; border-radius: 8px 8px 0 0; background: transparent;
+    color: var(--text-secondary); padding: 6px 14px; }
+  nav.tabs button.active { background: var(--surface-1); border-color: var(--border); color: var(--text-primary); font-weight: 600; }
+  .tab { display: grid; gap: 16px; }
+  .tab[hidden] { display: none; }
+  a { color: var(--series-1); }
+</style>
+</head>
+<body class="viz-root">
+<header>
+  <h1>ViaExam — OCR &amp; AI evaluation</h1>
+  <span class="pill" id="pill-model">model …</span>
+  <span class="pill" id="pill-langsmith">LangSmith …</span>
+  <span class="pill" id="pill-live">…</span>
+  <span class="spacer"></span>
+  <label class="pill" title="The page reloads its data only when an evaluation or an OCR document starts or finishes (pushed by the server; no polling)."><input type="checkbox" id="auto" checked style="margin:0"> Live updates <span id="live-state" class="muted"></span></label>
+  <button id="refresh">Refresh</button>
+  <button id="download" title="The selected run as JSON">Download run</button>
+  <button id="theme" title="Light / dark" aria-label="Switch light / dark">◐</button>
+</header>
+<nav class="tabs" role="tablist">
+  <button data-tab="ai" class="active" role="tab">Evaluation (AI)</button>
+  <button data-tab="ocr" role="tab">OCR</button>
+  <button data-tab="sheets" role="tab">Sheets: OCR + AI</button>
+</nav>
+
+<main>
+  <div id="auth" class="card banner" style="display:none">
+    <b>This server needs its internal token.</b>
+    <span class="secondary">Paste the value of INTERNAL_API_TOKEN (kept in this browser tab only).</span>
+    <div style="margin-top:8px; display:flex; gap:8px"><input id="token" type="password" style="flex:1" placeholder="X-Internal-Token">
+      <button id="token-save">Use token</button></div>
+  </div>
+  <div id="error" class="card banner" style="display:none"></div>
+
+  <div id="tab-ai" class="tab">
+  <section class="card">
+    <h2>Recent runs</h2>
+    <p class="sub">One row per evaluation (and per /preprocess-exam). Click a row to see its model calls. Newest first.</p>
+    <div class="scroll-sm"><table id="runs"></table></div>
+  </section>
+
+  <section id="run-title" class="card"></section>
+  <section class="tiles" id="tiles"></section>
+
+  <section class="card">
+    <h2>Model calls over time</h2>
+    <p class="sub">One row per call, from the start of the run. Grey: waiting for the GPU while another question
+      generated. Orange: time to first token (images encoded + prompt processed). Blue: writing the reply.</p>
+    <div class="legend">
+      <span><i class="swatch" style="background:var(--idle)"></i>Waiting for the GPU</span>
+      <span><i class="swatch" style="background:var(--series-2)"></i>Time to first token</span>
+      <span><i class="swatch" style="background:var(--series-1)"></i>Writing the reply</span>
+    </div>
+    <div class="scroll" id="timeline"></div>
+  </section>
+
+  <div class="grid-2">
+    <section class="card">
+      <h2>Tokens by purpose</h2>
+      <p class="sub">What the model read and wrote, per kind of call. System = the chat template around our prompt
+        (system prompt, role and image markers); user = the prompt the pipeline wrote (question, answers, rubric).</p>
+      <div class="legend">
+        <span><i class="swatch" style="background:var(--axis)"></i>System / chat template</span>
+        <span><i class="swatch" style="background:var(--series-1)"></i>Our prompt (user)</span>
+        <span><i class="swatch" style="background:var(--series-3)"></i>Image tokens</span>
+        <span><i class="swatch" style="background:var(--series-2)"></i>Reply tokens</span>
+      </div>
+      <div id="purpose-chart"></div>
+      <div style="margin-top:10px"><table id="purpose-table"></table></div>
+    </section>
+    <section class="card">
+      <h2>Agents (LangGraph nodes)</h2>
+      <p class="sub">How long each of the 9 agents took and what its model calls cost.</p>
+      <table id="agents"></table>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>Questions</h2>
+    <p class="sub">Model calls per question or part (rule-marked parts make none). "Retries": the reply could not be used and was asked again.</p>
+    <div class="scroll-sm"><table id="questions"></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Every model call</h2>
+    <p class="sub">Click a column to sort. <span class="flag">limit</span> = the reply reached its token limit and may be cut off
+      (a cut-off JSON reply is a common cause of wrong marks).</p>
+    <div style="display:flex; gap:8px; margin-bottom:8px; flex-wrap:wrap">
+      <select id="filter-purpose"><option value="">All purposes</option></select>
+      <input id="filter-text" placeholder="Filter by question / detail" style="min-width:220px">
+    </div>
+    <div class="scroll"><table id="calls"></table></div>
+  </section>
+
+  <div class="grid-2">
+    <section class="card">
+      <h2>Memory</h2>
+      <p class="sub" id="memory-sub">At the end of the selected run.</p>
+      <div id="memory"></div>
+    </section>
+    <section class="card">
+      <h2>What this evaluation held in memory</h2>
+      <p class="sub">The LangGraph state at the end of the run: every key, biggest first (approximate size in RAM;
+        page images are files on disk, removed after the run).</p>
+      <div class="scroll-sm"><table id="state"></table></div>
+    </section>
+  </div>
+
+  <div class="grid-2">
+    <section class="card">
+      <h2>Model, context window &amp; limits</h2>
+      <p class="sub">Read from the loaded model.</p>
+      <div id="model" class="kv"></div>
+    </section>
+    <section class="card">
+      <h2>LangSmith</h2>
+      <p class="sub">Tracing of every evaluation (agents, questions, model calls with tokens and time to first token).</p>
+      <div id="langsmith"></div>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>Calls outside an evaluation</h2>
+    <p class="sub">The start-up self-test and anything else not tied to a run (newest last).</p>
+    <div class="scroll-sm"><table id="outside"></table></div>
+  </section>
+  </div>
+
+  <div id="tab-ocr" class="tab" hidden>
+    <div id="ocr-unavailable" class="card banner" style="display:none"></div>
+    <section class="card">
+      <h2>Recent runs</h2>
+      <p class="sub">One row per document the OCR server read (a student sheet, an uploaded model answer). Click a row to see
+        its steps, pages and batches. Newest first; kept across restarts.</p>
+      <div class="scroll-sm"><table id="ocr-docs"></table></div>
+    </section>
+
+    <section id="ocr-title" class="card"></section>
+    <section class="tiles" id="ocr-tiles"></section>
+
+    <section class="card">
+      <h2>Steps over time</h2>
+      <p class="sub">From the moment the document arrived. Aqua: turning the PDF into page images and straightening / resizing
+        them. Grey: waiting for the model (another document was being read). Blue: reading. Orange: a page read again
+        (cut off, or empty the first time).</p>
+      <div class="legend">
+        <span><i class="swatch" style="background:var(--series-3)"></i>Preparing pages</span>
+        <span><i class="swatch" style="background:var(--idle)"></i>Waiting for the model</span>
+        <span><i class="swatch" style="background:var(--series-1)"></i>Reading</span>
+        <span><i class="swatch" style="background:var(--series-2)"></i>Reading again</span>
+      </div>
+      <div class="scroll" id="ocr-timeline"></div>
+    </section>
+
+    <div class="grid-2">
+      <section class="card">
+        <h2>Steps</h2>
+        <p class="sub">Where this document's time went.</p>
+        <table id="ocr-steps"></table>
+      </section>
+      <section class="card">
+        <h2>Pages</h2>
+        <p class="sub">Tokens written per page and the page's confidence. <span class="flag">cut off</span> = still longer than the
+          token budget after the re-read: the end of that page may be missing from the text the AI marks.</p>
+        <div class="scroll-sm"><table id="ocr-pages"></table></div>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>Every batch</h2>
+      <p class="sub">One row per Chandra model call (a batch of pages).</p>
+      <div class="scroll-sm"><table id="ocr-batches"></table></div>
+    </section>
+
+    <div class="grid-2">
+      <section class="card">
+        <h2>Memory</h2>
+        <p class="sub" id="ocr-memory-sub">The OCR server.</p>
+        <div id="ocr-memory"></div>
+      </section>
+      <section class="card">
+        <h2>Model &amp; limits</h2>
+        <p class="sub">The OCR server's settings. Chandra reports output tokens only: the image tokens it reads are not known.</p>
+        <div id="ocr-server" class="kv"></div>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>LangSmith (OCR)</h2>
+      <p class="sub">The OCR server's own traces: one per document, with its steps and batches.</p>
+      <div id="ocr-langsmith"></div>
+    </section>
+  </div>
+
+  <div id="tab-sheets" class="tab" hidden>
+    <section class="card">
+      <h2>Sheets: OCR + AI together</h2>
+      <p class="sub">One row per answer sheet: its OCR and its evaluation(s), joined by the sheet's thread id
+        (the backend sends <code>X-Trace-Thread-Id: sheet-&lt;id&gt;</code> to both servers). GPU cost = GPU-busy seconds ×
+        GPU_COST_PER_HOUR. Rows without a thread id (direct calls, answer-key OCR) stand alone.</p>
+      <div class="tiles" id="sheet-tiles"></div>
+    </section>
+    <section class="card">
+      <div class="legend">
+        <span><i class="swatch" style="background:var(--series-3)"></i>OCR GPU time</span>
+        <span><i class="swatch" style="background:var(--series-1)"></i>AI GPU time</span>
+      </div>
+      <div class="scroll"><table id="sheets"></table></div>
+    </section>
+  </div>
+</main>
+<div id="tooltip"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const state = { overview: null, run: null, selected: null, sort: { key: "seq", dir: 1 }, stream: null, retry: null,
+  lastVersion: null, pending: null,
+  ocr: null, ocrSelected: null, tab: "ai" };
+const TOKEN_KEY = "pipeline6-dashboard-token";
+
+// ── Formatting ─────────────────────────────────────────────────────────────────
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const int = (v) => (v == null ? "–" : Math.round(v).toLocaleString());
+const sec = (v, d = 2) => (v == null ? "–" : v >= 100 ? `${Math.round(v)} s` : `${(+v).toFixed(d)} s`);
+const ms = (v) => (v == null ? "–" : v < 1 ? `${Math.round(v * 1000)} ms` : sec(v));
+const rate = (v) => (v == null ? "–" : `${(+v).toFixed(1)}/s`);
+const mb = (v) => (v == null ? "–" : v >= 1024 ? `${(v / 1024).toFixed(1)} GB` : `${(+v).toFixed(0)} MB`);
+const bytes = (v) => (v == null ? "–" : v >= 2 ** 30 ? `${(v / 2 ** 30).toFixed(2)} GB` : v >= 2 ** 20 ? `${(v / 2 ** 20).toFixed(1)} MB` : v >= 1024 ? `${(v / 1024).toFixed(0)} KB` : `${v} B`);
+const pct = (v, d = 1) => (v == null ? "–" : `${(+v).toFixed(d)}%`);
+const when = (t) => (t ? new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "–");
+const costRate = () => state.overview?.cost?.gpu_cost_per_hour || 0;
+const money = (v) => (v == null ? "–" : new Intl.NumberFormat(undefined, { style: "currency", currency: state.overview?.cost?.currency || "USD",
+  maximumFractionDigits: v < 0.01 ? 5 : v < 1 ? 4 : 2 }).format(v));
+const gpuCost = (seconds) => (costRate() > 0 ? (seconds * costRate()) / 3600 : null);
+const purposeName = (p) => (state.overview?.purposes || {})[p] || p || "–";
+const STATUS = {
+  ok: ["var(--good)", "✓", "Finished"], running: ["var(--warning)", "●", "Running"],
+  failed: ["var(--critical)", "✕", "Failed"], interrupted: ["var(--serious)", "!", "Interrupted"],
+};
+const statusCell = (s) => { const [c, icon, label] = STATUS[s] || ["var(--text-muted)", "?", s];
+  return `<span class="status"><i class="dot" style="background:${c}"></i>${icon} ${esc(label)}</span>`; };
+
+// ── Data ───────────────────────────────────────────────────────────────────────
+async function getJSON(path) {
+  const token = sessionStorage.getItem(TOKEN_KEY);
+  const res = await fetch(path, { headers: token ? { "X-Internal-Token": token } : {}, cache: "no-store" });
+  if (res.status === 401) { $("auth").style.display = ""; throw new Error("unauthorized"); }
+  if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
+  $("auth").style.display = "none";
+  return res.json();
+}
+
+async function refresh() {
+  try {
+    [state.overview, state.ocr] = await Promise.all([getJSON("/telemetry/overview"),
+      getJSON("/telemetry/ocr").catch((e) => ({ available: false, error: e.message, documents: [] }))]);
+    const runs = state.overview.runs || [];
+    if (!state.selected || !runs.some((r) => r.run_id === state.selected)) state.selected = runs[0]?.run_id || null;
+    state.run = state.selected ? await getJSON(`/telemetry/runs/${encodeURIComponent(state.selected)}`) : null;
+    $("error").style.display = "none";
+    render();
+  } catch (e) {
+    if (e.message !== "unauthorized") { $("error").style.display = ""; $("error").textContent = `Could not load the data: ${e.message}`; }
+  }
+}
+
+// Live updates: one long request to /telemetry/stream. The server sends a line when an evaluation
+// or an OCR document starts or finishes; only then is the data reloaded. Nothing is polled.
+function stopListening() {
+  clearTimeout(state.retry);
+  if (state.stream) state.stream.abort();
+  state.stream = null;
+}
+function setLive(text) { $("live-state").textContent = text ? `(${text})` : ""; }
+function scheduleRefresh() { clearTimeout(state.pending); state.pending = setTimeout(refresh, 800); }
+async function listen() {
+  stopListening();
+  if (!$("auto").checked) { setLive(""); return; }
+  const ctrl = new AbortController();
+  state.stream = ctrl;
+  try {
+    const token = sessionStorage.getItem(TOKEN_KEY);
+    const res = await fetch("/telemetry/stream", { headers: token ? { "X-Internal-Token": token } : {}, signal: ctrl.signal, cache: "no-store" });
+    if (res.status === 401) { $("auth").style.display = ""; setLive("needs the token"); return; }
+    if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+    setLive("on");
+    const reader = res.body.getReader(), decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let cut;
+      while ((cut = buffer.indexOf("\n\n")) >= 0) {
+        const line = buffer.slice(0, cut).split("\n").find((l) => l.startsWith("data:"));
+        buffer = buffer.slice(cut + 2);
+        if (!line) continue;
+        const ev = JSON.parse(line.slice(5));
+        setLive(ev.ocr_live ? "on" : "on · OCR server not connected");
+        const key = `${ev.ai}|${ev.ocr}`;
+        if (state.lastVersion !== null && key !== state.lastVersion) scheduleRefresh();
+        state.lastVersion = key;
+      }
+    }
+  } catch (e) {
+    if (e.name === "AbortError") return;
+  }
+  // The server restarted or the connection dropped: listen again in 10 s (no data is fetched meanwhile).
+  setLive("reconnecting…");
+  state.retry = setTimeout(listen, 10000);
+}
+
+// ── Tooltip ────────────────────────────────────────────────────────────────────
+const tip = $("tooltip");
+function showTip(evt, html) {
+  tip.innerHTML = html; tip.style.display = "block";
+  const pad = 14, w = tip.offsetWidth, h = tip.offsetHeight;
+  let x = evt.clientX + pad, y = evt.clientY + pad;
+  if (x + w > innerWidth - 8) x = evt.clientX - w - pad;
+  if (y + h > innerHeight - 8) y = evt.clientY - h - pad;
+  tip.style.left = `${x}px`; tip.style.top = `${y}px`;
+}
+const hideTip = () => { tip.style.display = "none"; };
+const tipRows = (title, rows) => `<b>${esc(title)}</b>` + rows.map(([k, v]) => `<div class="row"><span class="secondary">${esc(k)}</span><span>${esc(v)}</span></div>`).join("");
+function bindTips(container, lookup) {
+  container.querySelectorAll("[data-tip]").forEach((el) => {
+    el.addEventListener("mousemove", (e) => showTip(e, lookup(el.dataset.tip)));
+    el.addEventListener("mouseleave", hideTip);
+  });
+}
+
+// ── Render ─────────────────────────────────────────────────────────────────────
+function render() {
+  renderHeader(); renderRuns();
+  const run = state.run;
+  if (!run) {
+    $("run-title").innerHTML = `<div class="empty">No evaluation has run since the server started${state.overview?.memory?.telemetry?.saved_to ? " (and none are saved)" : ""}.
+      Evaluate a sheet, then this page fills in by itself.</div>`;
+    ["tiles", "timeline", "purpose-chart", "purpose-table", "agents", "questions", "calls", "memory", "state"].forEach((id) => ($(id).innerHTML = ""));
+  } else {
+    renderRunTitle(run); renderTiles(run); renderTimeline(run); renderPurposes(run); renderAgents(run);
+    renderQuestions(run); renderCalls(run); renderMemory(run.memory || state.overview.memory, run); renderState(run);
+  }
+  renderModel(); renderLangSmith(); renderOutside();
+  renderOcr(); renderSheets();
+}
+
+function renderHeader() {
+  const o = state.overview, m = o.model || {}, ls = o.langsmith || {}, s = o.server || {};
+  $("pill-model").textContent = `${m.model || "model not loaded"} · ${m.device || "?"} · ${m.dtype || "?"}`;
+  $("pill-langsmith").innerHTML = `<i class="dot" style="background:${ls.enabled ? "var(--good)" : "var(--text-muted)"}"></i>LangSmith ${ls.enabled ? esc(ls.destination) : "off"}`;
+  const ev = s.evaluations || {};
+  $("pill-live").innerHTML = `<i class="dot" style="background:${ev.running ? "var(--warning)" : "var(--good)"}"></i>${ev.running || 0} running · ${ev.waiting || 0} waiting · ${int(ev.served)} served · v${esc(s.version)}`;
+}
+
+function renderRuns() {
+  const runs = state.overview.runs || [];
+  if (!runs.length) { $("runs").innerHTML = `<tr><td class="empty">No runs yet.</td></tr>`; return; }
+  $("runs").innerHTML = `<thead><tr><th>Started</th><th>Kind</th><th>Exam</th><th>Student</th><th>Status</th><th class="num">Marks</th>
+    <th class="num">Time</th><th class="num">Calls</th><th class="num">Tokens in</th><th class="num">Tokens out</th><th class="num">GPU</th><th class="num">Waiting</th><th>Check</th></tr></thead><tbody>` +
+    runs.map((r) => `<tr class="clickable ${r.run_id === state.selected ? "selected" : ""}" data-run="${esc(r.run_id)}">
+      <td>${when(r.started_at)}</td><td>${esc(r.kind)}</td><td>${esc(r.meta?.exam_id)}</td><td>${esc(r.meta?.student_id ?? "–")}</td>
+      <td>${statusCell(r.status)}</td><td class="num">${r.result?.max != null ? `${r.result.score}/${r.result.max}` : "–"}</td>
+      <td class="num">${sec(r.seconds, 1)}</td><td class="num">${int(r.calls)}</td><td class="num">${int(r.input_tokens)}</td>
+      <td class="num">${int(r.output_tokens)}</td><td class="num">${sec(r.gen_s, 1)}</td><td class="num">${sec(r.wait_s, 1)}</td>
+      <td>${r.hit_limit ? `<span class="flag">${r.hit_limit} cut off</span>` : ""}${r.failed ? ` <span class="flag">${r.failed} failed</span>` : ""}</td></tr>`).join("") + "</tbody>";
+  $("runs").querySelectorAll("tr[data-run]").forEach((tr) => tr.addEventListener("click", async () => {
+    state.selected = tr.dataset.run; await refresh();
+  }));
+}
+
+function renderRunTitle(run) {
+  const m = run.meta || {}, r = run.result || {}, url = run.trace_url;
+  const counters = Object.entries(run.counters || {}).map(([k, v]) => `${esc(k.replace(/_/g, " "))}: ${int(v)}`).join(" · ");
+  $("run-title").innerHTML = `<h2>${run.kind === "preprocess" ? "Preprocess" : "Evaluation"} ${esc(run.run_id)} — exam ${esc(m.exam_id)}${m.student_id ? `, student ${esc(m.student_id)}` : ""}</h2>
+    <p class="sub" style="margin:0">${statusCell(run.status)} · ${when(run.started_at)} · ${sec(run.seconds, 1)}
+      ${r.max != null ? ` · <b>${r.score}/${r.max}</b> (${pct(r.percentage)}, grade ${esc(r.grade)})` : ""}
+      ${r.needs_review ? ` · <span class="flag">${r.needs_review} need review</span>` : ""}
+      ${m.pages != null ? ` · ${m.pages} page image(s)` : ""} ${m.source ? ` · ${esc(m.source)}` : ""}
+      ${m.thread_id ? ` · thread <code>${esc(m.thread_id)}</code>` : ""}
+      ${url ? ` · <a href="${esc(url)}" target="_blank" rel="noopener">Open the trace in LangSmith ↗</a>` : run.trace_id ? ` · trace ${esc(run.trace_id)}` : ""}
+      ${counters ? `<br><span class="muted">Without a model call: ${counters}</span>` : ""}
+      ${run.error ? `<br><span class="flag">${esc(run.error)}</span>` : ""}</p>`;
+}
+
+function tile(label, value, note = "", alert = false) {
+  return `<div class="tile ${alert ? "alert" : ""}"><div class="label">${esc(label)}</div><div class="value">${value}</div><div class="note">${note}</div></div>`;
+}
+
+function renderTiles(run) {
+  const t = run.summary.totals, s = run.summary, m = state.overview.model || {};
+  const vramLimit = m.vram_limit_gb ? m.vram_limit_gb * 1024 : null;
+  $("tiles").innerHTML = [
+    tile("Prompt tokens (input)", int(t.input_tokens), `system ${int(t.system_tokens)} · our prompt ${int(t.user_tokens)} · image ${int(t.image_tokens)} (${int(t.images)} image${t.images === 1 ? "" : "s"})`),
+    tile("Reply tokens (output)", int(t.output_tokens), `${int(t.total_tokens)} tokens in total`),
+    tile("Model calls", int(t.calls), `${int(t.retries)} retries · ${int(t.failed)} failed`, t.failed > 0),
+    tile("Time to first token", ms(t.ttft_avg_s), `average · p50 ${ms(t.ttft_p50_s)} · p95 ${ms(t.ttft_p95_s)}`),
+    tile("Reply speed", rate(t.decode_tps), "tokens written per second (decoding)"),
+    tile("Prompt processing", rate(t.prefill_tps), "prompt tokens read per second (prefill)"),
+    tile("GPU time", sec(t.gen_s, 1), `+ ${sec(t.wait_s, 1)} waiting for the GPU · ${sec(t.prep_s, 1)} preparing`),
+    tile("Largest prompt", int(t.largest_prompt), s.context_window ? `${pct(s.largest_prompt_pct, 2)} of the ${int(s.context_window)}-token context window` : ""),
+    tile("Peak VRAM (one call)", mb(t.vram_peak_mb), `KV cache ≈ ${mb(t.kv_cache_peak_mb)}${vramLimit ? ` · limit ${mb(vramLimit)}` : ""}`),
+    tile("Replies cut at the limit", int(t.hit_limit), t.hit_limit ? "check these calls below" : "none: every reply finished", t.hit_limit > 0),
+    tile("GPU cost", t.cost != null ? money(t.cost) : sec(t.gen_s, 1), t.cost != null ? `${sec(t.gen_s, 1)} of GPU at ${money(costRate())}/hour` : "GPU-busy time; set GPU_COST_PER_HOUR to see money"),
+  ].join("");
+}
+
+function renderTimeline(run) {
+  const calls = run.calls || [];
+  if (!calls.length) { $("timeline").innerHTML = `<div class="empty">No model calls in this run (every part was marked by rule, or the calls were not measured).</div>`; return; }
+  const t0 = run.started_at, end = Math.max(run.seconds || 0, ...calls.map((c) => c.started_at - t0 + c.total_s));
+  const W = 1000, L = 210, R = 14, rowH = 14, gap = 4, top = 22;
+  const H = top + calls.length * (rowH + gap) + 6, x = (s) => L + (s / (end || 1)) * (W - L - R);
+  const ticks = niceTicks(end, 6);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Model calls over time">`;
+  ticks.forEach((v) => { svg += `<line class="gridline" x1="${x(v)}" x2="${x(v)}" y1="${top - 4}" y2="${H}"/><text class="tick" x="${x(v)}" y="12" text-anchor="middle">${v}s</text>`; });
+  calls.forEach((c, i) => {
+    const y = top + i * (rowH + gap), start = c.started_at - t0;
+    const waitStart = start + (c.prep_s || 0), genStart = waitStart + (c.wait_s || 0);
+    const ttft = c.ttft_s != null ? Math.min(c.ttft_s, c.gen_s) : null;
+    const label = `${c.question || c.detail || "–"} · ${purposeName(c.purpose)}`;
+    svg += `<text x="${L - 8}" y="${y + rowH - 3}" text-anchor="end">${esc(label.length > 34 ? label.slice(0, 33) + "…" : label)}</text>`;
+    const seg = (a, b, color) => { const w = Math.max(x(b) - x(a), b > a ? 1 : 0); return w ? `<rect x="${x(a)}" y="${y}" width="${w}" height="${rowH}" rx="2" fill="${color}"/>` : ""; };
+    svg += seg(waitStart, genStart, "var(--idle)");
+    if (ttft != null) {
+      svg += seg(genStart, genStart + ttft, "var(--series-2)");
+      if (c.gen_s - ttft > 0) svg += seg(genStart + ttft + 0.0001, genStart + c.gen_s, "var(--series-1)");
+    } else {
+      svg += seg(genStart, genStart + c.gen_s, "var(--series-1)");
+    }
+    if (!c.ok || c.hit_limit) svg += `<text x="${Math.min(x(genStart + c.gen_s) + 4, W - 4)}" y="${y + rowH - 3}" class="flag" style="fill:var(--critical-text)">${!c.ok ? "failed" : "limit"}</text>`;
+    svg += `<rect class="hit" x="0" y="${y - gap / 2}" width="${W}" height="${rowH + gap}" data-tip="${i}"/>`;
+  });
+  svg += `<line class="baseline" x1="${L}" x2="${L}" y1="${top - 4}" y2="${H}"/></svg>`;
+  $("timeline").innerHTML = svg;
+  bindTips($("timeline"), (i) => { const c = calls[+i]; return callTip(c); });
+}
+
+function callTip(c) {
+  return tipRows(`#${c.seq} ${purposeName(c.purpose)}${c.question ? " · " + c.question : ""}`, [
+    ["Agent", c.agent || "–"], ["Detail", c.detail || "–"],
+    ["Tokens in", `${int(c.input_tokens)} = system ${int(c.system_tokens)} + prompt ${int(c.user_tokens)} + image ${int(c.image_tokens)}`],
+    ["Tokens out", `${int(c.output_tokens)} of ${int(c.max_new_tokens)}`],
+    ["Waiting for the GPU", sec(c.wait_s)], ["Time to first token", ms(c.ttft_s)], ["Writing the reply", sec(c.decode_s)],
+    ["Reply speed", rate(c.decode_tps)], ["Prompt processing", rate(c.prefill_tps)],
+    ["Peak VRAM", mb(c.vram_peak_mb)], ["KV cache", mb(c.kv_cache_mb)], ["Context used", pct(c.context_pct, 2)],
+    ...(c.error ? [["Error", c.error]] : []),
+  ]);
+}
+
+function niceTicks(max, n) {
+  if (!max) return [0];
+  const raw = max / n, mag = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= raw);
+  const out = []; for (let v = 0; v <= max + 1e-9; v += step) out.push(+v.toFixed(6)); return out;
+}
+
+function renderPurposes(run) {
+  const rows = Object.entries(run.summary.by_purpose || {}).sort((a, b) => b[1].total_tokens - a[1].total_tokens);
+  if (!rows.length) { $("purpose-chart").innerHTML = ""; $("purpose-table").innerHTML = ""; return; }
+  const max = Math.max(...rows.map(([, a]) => a.total_tokens), 1);
+  const W = 620, L = 200, R = 70, rowH = 16, gap = 10, H = rows.length * (rowH + gap);   // drawn at about its card's width: labels stay legible
+  const x = (v) => (v / max) * (W - L - R);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Tokens by purpose">`;
+  rows.forEach(([p, a], i) => {
+    const y = i * (rowH + gap); let cx = L;
+    svg += `<text x="${L - 8}" y="${y + rowH - 4}" text-anchor="end">${esc(purposeName(p))}</text>`;
+    const user = a.user_tokens || (a.text_tokens - (a.system_tokens || 0));
+    const parts = [[a.system_tokens, "var(--axis)"], [user, "var(--series-1)"], [a.image_tokens, "var(--series-3)"],
+                   [a.output_tokens, "var(--series-2)"]].filter(([v]) => v > 0);
+    parts.forEach(([v, color], j) => {
+      const w = Math.max(x(v) - (j < parts.length - 1 ? 2 : 0), 1);
+      svg += `<rect x="${cx}" y="${y}" width="${w}" height="${rowH}" rx="${j === parts.length - 1 ? 4 : 0}" fill="${color}"/>`;
+      cx += x(v);
+    });
+    svg += `<text x="${cx + 6}" y="${y + rowH - 4}" style="fill:var(--text-primary)">${int(a.total_tokens)}</text>`;
+    svg += `<rect class="hit" x="0" y="${y - gap / 2}" width="${W}" height="${rowH + gap}" data-tip="${esc(p)}"/>`;
+  });
+  $("purpose-chart").innerHTML = svg + "</svg>";
+  bindTips($("purpose-chart"), (p) => { const a = run.summary.by_purpose[p]; return tipRows(purposeName(p), [
+    ["Calls", int(a.calls)], ["System / template tokens", int(a.system_tokens)], ["Our prompt tokens", int(a.user_tokens)],
+    ["Image tokens", int(a.image_tokens)],
+    ["Reply tokens", int(a.output_tokens)], ["Time to first token (avg)", ms(a.ttft_avg_s)], ["Reply speed", rate(a.decode_tps)], ["GPU time", sec(a.gen_s)]]); });
+  $("purpose-table").innerHTML = `<thead><tr><th>Purpose</th><th class="num">Calls</th><th class="num">In</th><th class="num">System</th><th class="num">Prompt</th><th class="num">Image</th><th class="num">Out</th>
+    <th class="num">Limit</th><th class="num">First token</th><th class="num">Reply speed</th><th class="num">GPU</th><th class="num">Waiting</th></tr></thead><tbody>` +
+    rows.map(([p, a]) => `<tr><td>${esc(purposeName(p))}</td><td class="num">${int(a.calls)}</td><td class="num">${int(a.input_tokens)}</td><td class="num">${int(a.system_tokens)}</td><td class="num">${int(a.user_tokens)}</td><td class="num">${int(a.image_tokens)}</td>
+      <td class="num">${int(a.output_tokens)}</td><td class="num">${int(a.max_new_tokens)}${a.hit_limit ? ` <span class="flag">(${a.hit_limit} hit)</span>` : ""}</td>
+      <td class="num">${ms(a.ttft_avg_s)}</td><td class="num">${rate(a.decode_tps)}</td><td class="num">${sec(a.gen_s, 1)}</td><td class="num">${sec(a.wait_s, 1)}</td></tr>`).join("") + "</tbody>";
+}
+
+function renderAgents(run) {
+  const agents = run.agents || [], by = run.summary.by_agent || {};
+  if (!agents.length) { $("agents").innerHTML = `<tr><td class="empty">No agent timings for this run.</td></tr>`; return; }
+  const max = Math.max(...agents.map((a) => a.seconds), 0.001);
+  $("agents").innerHTML = `<thead><tr><th>Agent</th><th class="num">Time</th><th style="width:30%"></th><th class="num">Calls</th><th class="num">In</th><th class="num">Out</th></tr></thead><tbody>` +
+    agents.map((a) => { const s = by[a.name] || {}; return `<tr><td>${a.ok ? "" : '<span class="flag">✕ </span>'}${esc(a.name)}</td><td class="num">${sec(a.seconds)}</td>
+      <td><div class="bar-track" title="${esc(sec(a.seconds))}"><div style="width:${(a.seconds / max) * 100}%; background:var(--series-1); border-radius:0 4px 4px 0"></div></div></td>
+      <td class="num">${int(s.calls || 0)}</td><td class="num">${int(s.input_tokens || 0)}</td><td class="num">${int(s.output_tokens || 0)}</td></tr>`; }).join("") + "</tbody>";
+}
+
+function renderQuestions(run) {
+  const rows = Object.entries(run.summary.by_question || {}).filter(([q]) => q !== "-").sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }));
+  const other = (run.summary.by_question || {})["-"];
+  if (!rows.length && !other) { $("questions").innerHTML = `<tr><td class="empty">No model calls.</td></tr>`; return; }
+  const line = (q, a) => `<tr><td>${esc(q)}</td><td class="num">${int(a.calls)}</td><td class="num">${int(a.retries)}</td><td class="num">${int(a.input_tokens)}</td>
+    <td class="num">${int(a.image_tokens)}</td><td class="num">${int(a.output_tokens)}</td><td class="num">${ms(a.ttft_avg_s)}</td><td class="num">${sec(a.gen_s)}</td>
+    <td class="num">${sec(a.wait_s)}</td><td>${a.hit_limit ? `<span class="flag">${a.hit_limit} cut off</span>` : ""}${a.failed ? ` <span class="flag">${a.failed} failed</span>` : ""}</td></tr>`;
+  $("questions").innerHTML = `<thead><tr><th>Question</th><th class="num">Calls</th><th class="num">Retries</th><th class="num">In</th><th class="num">Image</th>
+    <th class="num">Out</th><th class="num">First token</th><th class="num">GPU</th><th class="num">Waiting</th><th>Check</th></tr></thead><tbody>` +
+    rows.map(([q, a]) => line(q, a)).join("") + (other ? line("(whole sheet / not one question)", other) : "") + "</tbody>";
+}
+
+const CALL_COLUMNS = [
+  ["seq", "#", true], ["purpose", "Purpose"], ["question", "Question"], ["detail", "Detail"], ["agent", "Agent"],
+  ["images", "Img", true], ["system_tokens", "System", true], ["user_tokens", "Prompt", true], ["image_tokens", "Image", true], ["output_tokens", "Out", true],
+  ["max_new_tokens", "Limit", true], ["wait_s", "Wait", true], ["ttft_s", "First token", true], ["decode_s", "Writing", true],
+  ["decode_tps", "Tok/s", true], ["prefill_tps", "Prompt tok/s", true], ["vram_peak_mb", "VRAM", true], ["kv_cache_mb", "KV", true],
+  ["context_pct", "Context", true],
+];
+
+function renderCalls(run) {
+  const calls = run.calls || [];
+  const sel = $("filter-purpose"), current = sel.value;
+  const purposes = [...new Set(calls.map((c) => c.purpose))];
+  sel.innerHTML = `<option value="">All purposes</option>` + purposes.map((p) => `<option value="${esc(p)}">${esc(purposeName(p))}</option>`).join("");
+  sel.value = purposes.includes(current) ? current : "";
+  const text = $("filter-text").value.trim().toLowerCase();
+  const shown = calls.filter((c) => (!sel.value || c.purpose === sel.value) &&
+    (!text || `${c.question} ${c.detail}`.toLowerCase().includes(text)));
+  const { key, dir } = state.sort;
+  shown.sort((a, b) => { const va = a[key], vb = b[key]; if (va == null) return 1; if (vb == null) return -1;
+    return (typeof va === "number" ? va - vb : String(va).localeCompare(String(vb), undefined, { numeric: true })) * dir; });
+  const fmt = {
+    wait_s: sec, ttft_s: ms, decode_s: sec, decode_tps: rate, prefill_tps: rate, vram_peak_mb: mb, kv_cache_mb: mb,
+    context_pct: (v) => pct(v, 2), purpose: purposeName,
+  };
+  if (!shown.length) { $("calls").innerHTML = `<tr><td class="empty">No model calls${calls.length ? " match the filter" : " in this run"}.</td></tr>`; return; }
+  $("calls").innerHTML = `<thead><tr>${CALL_COLUMNS.map(([k, label, num]) => `<th class="sortable ${num ? "num" : ""}" data-key="${k}">${esc(label)}${k === key ? (dir > 0 ? " ▲" : " ▼") : ""}</th>`).join("")}</tr></thead><tbody>` +
+    shown.map((c) => {
+      const cells = CALL_COLUMNS.map(([k, , num]) => {
+        let v = fmt[k] ? fmt[k](c[k]) : num ? int(c[k]) : c[k] || "";
+        if (k === "output_tokens" && c.hit_limit) v = `${int(c[k])} <span class="flag">limit</span>`;
+        if (k === "seq" && !c.ok) v = `${c.seq} <span class="flag">✕</span>`;
+        return `<td class="${num ? "num" : ""}">${k === "output_tokens" || k === "seq" ? v : esc(v)}</td>`;
+      }).join("");
+      const extra = (c.error || c.prompt || c.reply) ? `<tr><td></td><td colspan="${CALL_COLUMNS.length - 1}">
+        ${c.error ? `<div class="flag">${esc(c.error)}</div>` : ""}
+        ${c.prompt ? `<details><summary>Prompt (start)</summary><pre>${esc(c.prompt)}</pre></details>` : ""}
+        ${c.reply ? `<details><summary>Reply (start)</summary><pre>${esc(c.reply)}</pre></details>` : ""}</td></tr>` : "";
+      return `<tr data-tip="${c.seq}">${cells}</tr>${extra}`;
+    }).join("") + "</tbody>";
+  $("calls").querySelectorAll("th.sortable").forEach((th) => th.addEventListener("click", () => {
+    state.sort = { key: th.dataset.key, dir: state.sort.key === th.dataset.key ? -state.sort.dir : 1 }; renderCalls(state.run);
+  }));
+  bindTips($("calls"), (seq) => callTip(calls.find((c) => String(c.seq) === seq)));
+}
+
+function renderMemory(mem, run) {
+  if (!mem || !Object.keys(mem).length) { $("memory").innerHTML = `<div class="empty">No memory snapshot.</div>`; return; }
+  const g = mem.gpu, m = state.overview.model || {}, t = run.summary.totals;
+  $("memory-sub").textContent = `Taken ${when(mem.at)} (end of the selected run).`;
+  let html = "";
+  if (g) {
+    const limit = m.vram_limit_gb ? m.vram_limit_gb * 1024 : g.total_mb;
+    const weights = mem.model_weights_mb || 0, kv = t.kv_cache_peak_mb || 0;
+    const work = Math.max((t.vram_peak_mb || 0) - weights - kv, 0);
+    const free = Math.max(limit - weights - kv - work, 0);
+    const seg = (v, color, label) => v > 0 ? `<div style="width:${(v / limit) * 100}%; background:${color}" data-tip="${esc(label)}|${v}"></div>` : "";
+    html += `<div class="legend"><span><i class="swatch" style="background:var(--series-1)"></i>Model weights ${mb(weights)}</span>
+      <span><i class="swatch" style="background:var(--series-3)"></i>KV cache (largest call) ${mb(kv)}</span>
+      <span><i class="swatch" style="background:var(--series-2)"></i>Other working memory at the peak ${mb(work)}</span>
+      <span><i class="swatch" style="background:var(--surface-2); outline:1px solid var(--axis)"></i>Free within the evaluator's limit ${mb(free)}</span></div>
+      <div class="bar-track" id="vram-bar">${seg(weights, "var(--series-1)", "Model weights")}${seg(kv, "var(--series-3)", "KV cache (largest call)")}${seg(work, "var(--series-2)", "Other working memory at the peak")}</div>
+      <p class="sub" style="margin-top:6px">Peak of the largest call ${mb(t.vram_peak_mb)} of the evaluator's ${mb(limit)} limit · GPU ${esc(g.device)}:
+        ${mb(g.used_all_processes_mb)} used by all processes (OCR server included) of ${mb(g.total_mb)} · now allocated ${mb(g.allocated_mb)}, reserved ${mb(g.reserved_mb)}.</p>`;
+  } else {
+    html += `<p class="sub">No GPU in use (CPU run): the model weights live in RAM${mem.model_weights_mb ? ` (${mb(mem.model_weights_mb)})` : ""}.</p>`;
+  }
+  if (mem.process || mem.system) {
+    html += `<div class="kv" style="margin-bottom:10px">
+      ${mem.process ? `<div>This server (RAM)</div><div>${mb(mem.process.rss_mb)} · ${int(mem.process.threads)} threads</div>` : ""}
+      ${mem.system ? `<div>Machine RAM</div><div>${mb(mem.system.available_mb)} free of ${mb(mem.system.total_mb)} (${pct(mem.system.used_percent, 0)} used)</div>` : ""}
+      ${mem.telemetry ? `<div>Runs kept for this page</div><div>${int(mem.telemetry.runs_in_memory)} of ${int(mem.telemetry.keep)}${mem.telemetry.saved_to ? ` · saved to ${esc(mem.telemetry.saved_to)}` : " · not saved"}</div>` : ""}
+    </div>`;
+  }
+  const caches = mem.caches || [];
+  if (caches.length) {
+    html += `<table><thead><tr><th>Kept between evaluations</th><th class="num">Entries</th><th class="num">Size</th><th>Note</th></tr></thead><tbody>` +
+      caches.map((c) => `<tr><td>${esc(c.name)}</td><td class="num">${int(c.entries)}${c.max ? ` / ${int(c.max)}` : ""}</td><td class="num">${c.bytes != null ? bytes(c.bytes) : "–"}</td>
+        <td class="muted">${esc(c.note || c.error || "")}</td></tr>`).join("") + "</tbody></table>";
+  }
+  $("memory").innerHTML = html;
+  bindTips($("memory"), (v) => { const [label, val] = v.split("|"); return tipRows(label, [["Size", mb(+val)]]); });
+}
+
+function renderState(run) {
+  const rows = run.state || [];
+  if (!rows.length) { $("state").innerHTML = `<tr><td class="empty">Not recorded for this run.</td></tr>`; return; }
+  const total = rows.reduce((s, r) => s + (r.bytes || 0), 0);
+  $("state").innerHTML = `<thead><tr><th>State key</th><th>Type</th><th class="num">Items</th><th class="num">In RAM</th><th class="num">On disk</th></tr></thead><tbody>` +
+    rows.map((r) => `<tr><td><code>${esc(r.key)}</code></td><td class="muted">${esc(r.type)}</td><td class="num">${int(r.items)}</td>
+      <td class="num">${bytes(r.bytes)}</td><td class="num">${r.disk_bytes ? `${bytes(r.disk_bytes)} (${int(r.files)} files)` : ""}</td></tr>`).join("") +
+    `<tr><td><b>Total</b></td><td></td><td></td><td class="num"><b>${bytes(total)}</b></td><td></td></tr></tbody>`;
+}
+
+function renderModel() {
+  const m = state.overview.model || {}, s = state.overview.server || {};
+  if (!m.context_window) { $("model").innerHTML = `<div>Model</div><div>${esc(m.model || "–")} (not loaded yet)</div>`; return; }
+  const items = [
+    ["Model", m.model], ["Parameters", `${(m.parameters / 1e9).toFixed(2)} billion`], ["Weights in memory", bytes(m.weights_bytes)],
+    ["Precision", `${m.dtype}${m.quantized_4bit ? " (4-bit weights)" : ""}`], ["Attention", m.attn], ["Device", m.device],
+    ["Context window", `${int(m.context_window)} tokens${m.sliding_window ? ` (sliding window ${int(m.sliding_window)})` : ""}`],
+    ["Layers / heads / KV heads", `${m.layers} / ${m.attention_heads} / ${m.kv_heads} (head size ${m.head_dim})`],
+    ["KV cache per token", `${bytes(m.kv_bytes_per_token)} → 1,000 tokens ≈ ${bytes(m.kv_bytes_per_token * 1000)}`],
+    ["Image tokens per image", m.image_tokens_min ? `${int(m.image_tokens_min)} – ${int(m.image_tokens_max)} (${int(m.image_min_pixels)} – ${int(m.image_max_pixels)} pixels)` : "–"],
+    ["Pages turned into images", `up to ${int(s.max_pages)}, longest side ${int(s.page_image_max_dim)} px`],
+    ["Vocabulary", int(m.vocab_size)], ["Decoding", `${m.decoding} (same sheet → same marks)`],
+    ["Questions marked at once", int(s.question_concurrency)], ["GPU limit for the evaluator", m.vram_limit_gb ? `${m.vram_limit_gb} GB` : "–"],
+  ];
+  $("model").innerHTML = items.map(([k, v]) => `<div>${esc(k)}</div><div>${esc(v ?? "–")}</div>`).join("");
+}
+
+function renderLangSmith() {
+  const ls = state.overview.langsmith || {};
+  const url = ls.project_url;
+  $("langsmith").innerHTML = `<div class="kv">
+      <div>Tracing</div><div>${ls.enabled ? '<span class="ok-text">✓ on</span>' : "off"}</div>
+      <div>Destination</div><div>${esc(ls.destination)}</div>
+      <div>Endpoint</div><div>${esc(ls.endpoint)}</div>
+      <div>SDK</div><div>langsmith ${esc(ls.sdk_version || "not installed")}</div>
+      <div>Inputs / outputs sent</div><div>${ls.hide_inputs ? "inputs hidden" : `inputs trimmed to ${int(ls.max_text_chars)} characters per field`} · ${ls.hide_outputs ? "outputs hidden" : "outputs sent"} · images never</div>
+      ${url ? `<div>Project</div><div><a href="${esc(url)}" target="_blank" rel="noopener">Open in LangSmith ↗</a></div>` : ""}
+    </div>
+    ${(ls.problems || []).length ? `<ul class="problems">${ls.problems.map((p) => `<li>${esc(p)}</li>`).join("")}</ul>` : ""}
+    ${!ls.enabled ? `<p class="sub" style="margin-top:8px">Turn it on in <code>.env.local</code>: LANGSMITH_TRACING=true, LANGSMITH_API_KEY, LANGSMITH_AGENT_ID, LANGSMITH_AGENT_ENVIRONMENT.</p>` : ""}`;
+}
+
+function renderOutside() {
+  const o = state.overview.outside || {}, calls = o.calls || [];
+  if (!calls.length) { $("outside").innerHTML = `<tr><td class="empty">None.</td></tr>`; return; }
+  $("outside").innerHTML = `<thead><tr><th>When</th><th>Purpose</th><th class="num">In</th><th class="num">Out</th><th class="num">First token</th><th class="num">GPU</th><th></th></tr></thead><tbody>` +
+    calls.map((c) => `<tr><td>${when(c.started_at)}</td><td>${esc(purposeName(c.purpose))}</td><td class="num">${int(c.input_tokens)}</td><td class="num">${int(c.output_tokens)}</td>
+      <td class="num">${ms(c.ttft_s)}</td><td class="num">${sec(c.gen_s)}</td><td>${c.ok ? "" : `<span class="flag">${esc(c.error)}</span>`}</td></tr>`).join("") + "</tbody>";
+}
+
+// ── OCR tab ────────────────────────────────────────────────────────────────────
+const OCR_REASON = { read: "Reading", "re-read cut-off page": "Reading again (cut off)", "re-read empty page": "Reading again (empty)" };
+const ocrReason = (r) => OCR_REASON[r] || r;
+
+function renderOcr() {
+  const o = state.ocr || {}, docs = o.documents || [];
+  $("ocr-unavailable").style.display = o.available ? "none" : "";
+  $("ocr-unavailable").innerHTML = o.available ? "" : `<b>The OCR server's figures could not be read.</b>
+    <span class="secondary">${esc(o.error || "")} — ${esc(o.url || "")}. Set OCR_SERVER_URL (or OCR_TELEMETRY_URL) in the AI server's .env.local.</span>`;
+  renderOcrServer(o);
+  if (!docs.length) {
+    $("ocr-docs").innerHTML = `<tr><td class="empty">${o.available ? "No documents read yet." : "–"}</td></tr>`;
+    $("ocr-title").innerHTML = `<div class="empty">Send a sheet to the OCR server, then this tab fills in by itself.</div>`;
+    ["ocr-tiles", "ocr-timeline", "ocr-steps", "ocr-pages", "ocr-batches"].forEach((id) => ($(id).innerHTML = ""));
+    renderOcrMemory(o, null);
+    return;
+  }
+  if (!docs.some((d) => d.id === state.ocrSelected)) state.ocrSelected = docs[0].id;
+  $("ocr-docs").innerHTML = `<thead><tr><th>Started</th><th>File</th><th>Sheet (thread)</th><th>Status</th><th class="num">Pages</th>
+    <th class="num">Time</th><th class="num">Batches</th><th class="num">Tokens out</th><th class="num">Tok/s</th><th class="num">GPU</th>
+    <th class="num">Waiting</th><th class="num">Characters</th><th>Check</th></tr></thead><tbody>` +
+    docs.map((d) => { const s = d.summary || {}; return `<tr class="clickable ${d.id === state.ocrSelected ? "selected" : ""}" data-doc="${esc(d.id)}">
+      <td>${when(d.started_at)}</td><td>${esc(d.filename)}</td><td class="muted">${esc(d.thread_id || "–")}</td><td>${statusCell(d.status)}</td>
+      <td class="num">${int(d.pages)}</td><td class="num">${sec(d.seconds, 1)}</td><td class="num">${int(s.batches)}</td><td class="num">${int(s.output_tokens)}</td>
+      <td class="num">${rate(s.tokens_per_s)}</td><td class="num">${sec(s.gen_s, 1)}</td><td class="num">${sec(s.wait_s, 1)}</td><td class="num">${int(d.characters)}</td>
+      <td>${(d.cut_off_pages || []).length ? `<span class="flag">${d.cut_off_pages.length} cut off</span>` : ""}${(d.retried_pages || []).length ? ` ${d.retried_pages.length} re-read` : ""}${d.status === "failed" ? ' <span class="flag">failed</span>' : ""}</td></tr>`; }).join("") + "</tbody>";
+  $("ocr-docs").querySelectorAll("tr[data-doc]").forEach((tr) => tr.addEventListener("click", () => { state.ocrSelected = tr.dataset.doc; renderOcr(); }));
+
+  const d = docs.find((x) => x.id === state.ocrSelected), s = d.summary || {};
+  const blank = (d.blank_pages || []).length, read = Math.max((d.pages || 0) - blank, 0);
+  $("ocr-title").innerHTML = `<h2>OCR ${esc(d.id)} — ${esc(d.filename)}</h2>
+    <p class="sub" style="margin:0">${statusCell(d.status)} · ${when(d.started_at)} · ${sec(d.seconds, 1)} · ${bytes(d.bytes)} ${d.pdf ? "PDF" : "image"}
+      · ${int(d.pages)} page(s) · ${int(d.characters)} characters read · confidence ${d.average_confidence ?? "–"}
+      ${d.thread_id ? ` · thread <code>${esc(d.thread_id)}</code>` : ""}
+      ${d.trace_url ? ` · <a href="${esc(d.trace_url)}" target="_blank" rel="noopener">Open the trace in LangSmith ↗</a>` : d.trace_id ? ` · trace ${esc(d.trace_id)}` : ""}
+      ${(d.warnings || []).length ? `<br><span class="flag">${d.warnings.map(esc).join(" · ")}</span>` : ""}
+      ${d.error ? `<br><span class="flag">${esc(d.error)}</span>` : ""}</p>`;
+  $("ocr-tiles").innerHTML = [
+    tile("Output tokens", int(s.output_tokens), `${int(s.tokens_per_page)} per page read · largest page ${int(s.largest_page_tokens)}`),
+    tile("Reading speed", rate(s.tokens_per_s), "tokens written per second"),
+    tile("Time per page", sec(s.seconds_per_page), `${sec(d.seconds, 1)} for the whole document`),
+    tile("GPU time", sec(s.gen_s, 1), `+ ${sec(s.wait_s, 1)} waiting for the model`),
+    tile("Preparing pages", sec((d.render_s || 0) + (d.condition_s || 0)), `render ${sec(d.render_s)} · straighten/resize ${sec(d.condition_s)}`),
+    tile("Pages", int(d.pages), `${int(read)} read · ${int(blank)} blank (skipped)`),
+    tile("Read again", int((d.retried_pages || []).length), (d.retried_pages || []).length ? `pages ${d.retried_pages.join(", ")}` : "every page read once"),
+    tile("Pages cut off", int((d.cut_off_pages || []).length), (d.cut_off_pages || []).length ? `pages ${d.cut_off_pages.join(", ")}` : "every page fit its budget", (d.cut_off_pages || []).length > 0),
+    tile("Peak VRAM (one batch)", mb(s.vram_peak_mb), d.memory?.rss_mb != null ? `RAM ${mb(d.memory.rss_mb)} at the end` : ""),
+    tile("GPU cost", s.cost != null ? money(s.cost) : (gpuCost(s.gen_s || 0) != null ? money(gpuCost(s.gen_s || 0)) : sec(s.gen_s, 1)),
+         costRate() > 0 ? `at ${money(costRate())}/hour` : "GPU-busy time; set GPU_COST_PER_HOUR to see money"),
+  ].join("");
+  renderOcrTimeline(d); renderOcrSteps(d); renderOcrPages(d); renderOcrBatches(d); renderOcrMemory(o, d);
+}
+
+function renderOcrTimeline(d) {
+  const rows = [];
+  (d.steps || []).forEach((st) => rows.push({ label: st.name === "render" ? "Render pages" : "Straighten / resize", start: st.start_s,
+    segs: [[st.start_s, st.start_s + st.seconds, "var(--series-3)"]], tip: [[st.name === "render" ? "Render pages" : "Straighten / resize", sec(st.seconds)]] }));
+  (d.batches || []).forEach((b) => {
+    const read = b.start_s + b.wait_s, color = b.reason === "read" ? "var(--series-1)" : "var(--series-2)";
+    rows.push({ label: `${ocrReason(b.reason)} · p. ${b.pages.join(", ")}`, start: b.start_s,
+      segs: [[b.start_s, read, "var(--idle)"], [read, read + b.gen_s, color]],
+      tip: [["Pages", b.pages.join(", ")], ["Waiting for the model", sec(b.wait_s)], ["Reading", sec(b.gen_s)], ["Tokens out", int(b.output_tokens)],
+            ["Per page", b.tokens_per_page.join(" / ")], ["Speed", rate(b.tokens_per_s)], ["Budget per page", int(b.max_tokens)], ["Peak VRAM", mb(b.vram_peak_mb)]] });
+  });
+  if (!rows.length) { $("ocr-timeline").innerHTML = `<div class="empty">No steps recorded for this document.</div>`; return; }
+  rows.sort((a, b) => a.start - b.start);
+  const end = Math.max(d.seconds || 0, ...rows.flatMap((r) => r.segs.map((sg) => sg[1])), 0.001);
+  const W = 1000, L = 210, R = 14, rowH = 14, gap = 4, top = 22, H = top + rows.length * (rowH + gap) + 6;
+  const x = (v) => L + (v / end) * (W - L - R);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="OCR steps over time">`;
+  niceTicks(end, 6).forEach((v) => { svg += `<line class="gridline" x1="${x(v)}" x2="${x(v)}" y1="${top - 4}" y2="${H}"/><text class="tick" x="${x(v)}" y="12" text-anchor="middle">${v}s</text>`; });
+  rows.forEach((r, i) => {
+    const y = top + i * (rowH + gap);
+    svg += `<text x="${L - 8}" y="${y + rowH - 3}" text-anchor="end">${esc(r.label.length > 34 ? r.label.slice(0, 33) + "…" : r.label)}</text>`;
+    r.segs.forEach(([a, b, color]) => { const w = x(b) - x(a); if (w > 0.3) svg += `<rect x="${x(a)}" y="${y}" width="${Math.max(w, 1)}" height="${rowH}" rx="2" fill="${color}"/>`; });
+    svg += `<rect class="hit" x="0" y="${y - gap / 2}" width="${W}" height="${rowH + gap}" data-tip="${i}"/>`;
+  });
+  $("ocr-timeline").innerHTML = svg + `<line class="baseline" x1="${L}" x2="${L}" y1="${top - 4}" y2="${H}"/></svg>`;
+  bindTips($("ocr-timeline"), (i) => tipRows(rows[+i].label, rows[+i].tip));
+}
+
+function renderOcrSteps(d) {
+  const batches = d.batches || [], group = (f) => batches.filter(f);
+  const reads = group((b) => b.reason === "read"), again = group((b) => b.reason !== "read");
+  const sum = (list, k) => list.reduce((a, b) => a + (b[k] || 0), 0);
+  const rows = [
+    ["Render pages (PDF → images)", d.render_s || 0, null, null, null],
+    ["Straighten / resize", d.condition_s || 0, null, null, null],
+    ["Waiting for the model", sum(batches, "wait_s"), null, null, null],
+    ["Reading", sum(reads, "gen_s"), reads.length, sum(reads, "output_tokens"), reads.flatMap((b) => b.pages).length],
+    ...(again.length ? [["Reading again", sum(again, "gen_s"), again.length, sum(again, "output_tokens"), again.flatMap((b) => b.pages).length]] : []),
+  ];
+  const max = Math.max(...rows.map((r) => r[1]), 0.001);
+  $("ocr-steps").innerHTML = `<thead><tr><th>Step</th><th class="num">Time</th><th style="width:32%"></th><th class="num">Calls</th><th class="num">Pages</th><th class="num">Tokens out</th></tr></thead><tbody>` +
+    rows.map(([name, t, calls, tokens, pages]) => `<tr><td>${esc(name)}</td><td class="num">${sec(t)}</td>
+      <td><div class="bar-track"><div style="width:${(t / max) * 100}%; background:var(--series-1); border-radius:0 4px 4px 0"></div></div></td>
+      <td class="num">${calls == null ? "" : int(calls)}</td><td class="num">${pages == null ? "" : int(pages)}</td><td class="num">${tokens == null ? "" : int(tokens)}</td></tr>`).join("") +
+    `<tr><td><b>Whole document</b></td><td class="num"><b>${sec(d.seconds)}</b></td><td></td><td class="num">${int(batches.length)}</td><td class="num">${int(d.pages)}</td><td class="num">${int(sum(batches, "output_tokens"))}</td></tr></tbody>`;
+}
+
+function renderOcrPages(d) {
+  const n = d.pages || 0;
+  if (!n) { $("ocr-pages").innerHTML = `<tr><td class="empty">No pages.</td></tr>`; return; }
+  const tokens = (p) => d.page_tokens?.[String(p)] || 0, max = Math.max(...Array.from({ length: n }, (_, i) => tokens(i + 1)), 1);
+  $("ocr-pages").innerHTML = `<thead><tr><th>Page</th><th>Size</th><th class="num">Tokens out</th><th style="width:28%"></th><th class="num">Confidence</th><th>Notes</th></tr></thead><tbody>` +
+    Array.from({ length: n }, (_, i) => i + 1).map((p) => `<tr><td>${p}</td><td class="muted">${esc((d.page_sizes || [])[p - 1] || "")}</td>
+      <td class="num">${int(tokens(p))}</td><td><div class="bar-track"><div style="width:${(tokens(p) / max) * 100}%; background:var(--series-1); border-radius:0 4px 4px 0"></div></div></td>
+      <td class="num">${d.page_confidence?.[String(p)] ?? "–"}</td><td>${[
+        (d.blank_pages || []).includes(p) ? "blank — skipped" : "", (d.retried_pages || []).includes(p) ? "read twice" : "",
+        (d.cut_off_pages || []).includes(p) ? '<span class="flag">cut off</span>' : ""].filter(Boolean).join(" · ")}</td></tr>`).join("") + "</tbody>";
+}
+
+function renderOcrBatches(d) {
+  const batches = d.batches || [];
+  $("ocr-batches").innerHTML = batches.length ? `<thead><tr><th>#</th><th>Kind</th><th>Pages</th><th class="num">Start</th><th class="num">Waiting</th>
+    <th class="num">Reading</th><th class="num">Tokens out</th><th>Per page</th><th class="num">Budget/page</th><th class="num">Tok/s</th><th class="num">Peak VRAM</th><th>Check</th></tr></thead><tbody>` +
+    batches.map((b, i) => `<tr><td>${i + 1}</td><td>${esc(ocrReason(b.reason))}</td><td>${esc(b.pages.join(", "))}</td><td class="num">${sec(b.start_s)}</td>
+      <td class="num">${sec(b.wait_s)}</td><td class="num">${sec(b.gen_s)}</td><td class="num">${int(b.output_tokens)}</td><td class="muted">${esc(b.tokens_per_page.join(" / "))}</td>
+      <td class="num">${int(b.max_tokens)}</td><td class="num">${rate(b.tokens_per_s)}</td><td class="num">${mb(b.vram_peak_mb)}</td>
+      <td>${b.cut_off_pages.length ? `<span class="flag">cut off: ${b.cut_off_pages.join(", ")}</span>` : ""}${b.error ? `<span class="flag">${esc(b.error)}</span>` : ""}</td></tr>`).join("") + "</tbody>"
+    : `<tr><td class="empty">No model calls (every page was blank).</td></tr>`;
+}
+
+function renderOcrMemory(o, d) {
+  const now = o.memory || {}, end = d?.memory || {};
+  const line = (m) => [m.rss_mb != null ? `RAM ${mb(m.rss_mb)}${m.threads ? ` · ${int(m.threads)} threads` : ""}` : "",
+    m.vram_allocated_mb != null ? `VRAM ${mb(m.vram_allocated_mb)} allocated, ${mb(m.vram_reserved_mb)} reserved` : "",
+    m.gpu_used_all_processes_mb != null ? `GPU ${mb(m.gpu_used_all_processes_mb)} of ${mb(m.gpu_total_mb)} used by all processes` : ""].filter(Boolean).join(" · ") || "–";
+  $("ocr-memory-sub").textContent = d ? `At the end of ${d.filename}, and now.` : "Now.";
+  $("ocr-memory").innerHTML = `<div class="kv">
+      ${d ? `<div>End of this document</div><div>${esc(line(end))}</div>` : ""}
+      ${d ? `<div>Peak VRAM (one batch)</div><div>${mb(d.summary?.vram_peak_mb)}${d.summary?.vram_peak_mb == null ? " (no GPU in use: CPU run)" : ""}</div>` : ""}
+      <div>OCR server now</div><div>${esc(line(now))}</div>
+      ${now.ram_total_mb ? `<div>Machine RAM</div><div>${mb(now.ram_available_mb)} free of ${mb(now.ram_total_mb)}</div>` : ""}
+    </div>`;
+}
+
+function renderOcrServer(o) {
+  const sv = o.server || {}, ls = sv.langsmith || {};
+  $("ocr-server").innerHTML = o.available ? [
+    ["Model", `${sv.model} · ${sv.device}${sv.model_loaded ? "" : " (not loaded)"}`],
+    ["Batch", `${int(sv.batch_size)} page(s) per model call`],
+    ["Page images", `longest side ${int(sv.max_side_px)} px · PDF rendered at ${int(sv.pdf_dpi)} dpi · up to ${int(sv.max_pages)} pages`],
+    ["Token budget per page", `${int(sv.max_tokens_per_page)} — a cut-off page is read again with ${int(sv.retry_max_tokens)}`],
+    ["Documents", `${int(sv.documents?.running)} running · ${int(sv.documents?.waiting)} waiting · ${int(sv.documents?.served)} served · ${int(sv.documents?.rejected)} turned away (busy)`],
+    ["GPU price", sv.gpu_cost_per_hour ? `${money(sv.gpu_cost_per_hour)}/hour` : "not set (GPU_COST_PER_HOUR)"],
+  ].map(([k, v]) => `<div>${esc(k)}</div><div>${esc(v)}</div>`).join("") : `<div>Server</div><div>not reachable</div>`;
+  $("ocr-langsmith").innerHTML = o.available ? `<div class="kv">
+      <div>Tracing</div><div>${ls.enabled ? '<span class="ok-text">✓ on</span>' : "off"}</div>
+      <div>Destination</div><div>${esc(ls.destination || "–")}</div>
+      <div>Endpoint</div><div>${esc(ls.endpoint || "–")}</div>
+      <div>SDK</div><div>langsmith ${esc(ls.sdk_version || "not installed")}</div>
+      <div>Inputs / outputs sent</div><div>${ls.hide_inputs ? "inputs hidden" : `inputs trimmed to ${int(ls.max_text_chars)} characters per field`} · ${ls.hide_outputs ? "outputs hidden" : "page text sent"} · images never</div>
+      ${ls.project_url ? `<div>Project</div><div><a href="${esc(ls.project_url)}" target="_blank" rel="noopener">Open in LangSmith ↗</a></div>` : ""}
+    </div>${(ls.problems || []).length ? `<ul class="problems">${ls.problems.map((p) => `<li>${esc(p)}</li>`).join("")}</ul>` : ""}` : "";
+}
+
+// ── Sheets tab: OCR + AI joined by thread id ───────────────────────────────────
+function renderSheets() {
+  const runs = (state.overview?.runs || []).filter((r) => r.kind === "evaluation"), docs = state.ocr?.documents || [];
+  const sheets = new Map();
+  const get = (k) => { if (!sheets.has(k)) sheets.set(k, { key: k, ai: [], ocr: [] }); return sheets.get(k); };
+  runs.forEach((r) => get(r.meta?.thread_id || `run ${r.run_id}`).ai.push(r));
+  docs.forEach((d) => get(d.thread_id || `ocr ${d.id}`).ocr.push(d));
+  const rows = [...sheets.values()].map((s) => {
+    const ocrGpu = s.ocr.reduce((a, d) => a + (d.summary?.gen_s || 0), 0), aiGpu = s.ai.reduce((a, r) => a + (r.gen_s || 0), 0);
+    const last = [...s.ai].sort((a, b) => b.started_at - a.started_at)[0];
+    return {
+      ...s, last, ocrGpu, aiGpu, gpu: ocrGpu + aiGpu,
+      pages: s.ocr.reduce((a, d) => a + (d.pages || 0), 0) || last?.meta?.pages || 0,
+      ocrSeconds: s.ocr.reduce((a, d) => a + (d.seconds || 0), 0), aiSeconds: s.ai.reduce((a, r) => a + (r.seconds || 0), 0),
+      ocrTokens: s.ocr.reduce((a, d) => a + (d.summary?.output_tokens || 0), 0),
+      aiIn: s.ai.reduce((a, r) => a + (r.input_tokens || 0), 0), aiOut: s.ai.reduce((a, r) => a + (r.output_tokens || 0), 0),
+      started: Math.min(...s.ai.map((r) => r.started_at), ...s.ocr.map((d) => d.started_at)),
+    };
+  }).sort((a, b) => b.started - a.started);
+  const both = rows.filter((r) => r.ai.length && r.ocr.length), n = Math.max(rows.length, 1);
+  const sum = (f) => rows.reduce((a, r) => a + f(r), 0), pagesAll = Math.max(sum((r) => r.pages), 1);
+  $("sheet-tiles").innerHTML = [
+    tile("Sheets", int(rows.length), `${int(both.length)} with both OCR and evaluation`),
+    tile("Time per sheet", sec(sum((r) => r.ocrSeconds + r.aiSeconds) / n, 1), `OCR ${sec(sum((r) => r.ocrSeconds) / n, 1)} + AI ${sec(sum((r) => r.aiSeconds) / n, 1)}`),
+    tile("Tokens per sheet", int(sum((r) => r.ocrTokens + r.aiIn + r.aiOut) / n), `OCR out ${int(sum((r) => r.ocrTokens) / n)} · AI in ${int(sum((r) => r.aiIn) / n)} · AI out ${int(sum((r) => r.aiOut) / n)}`),
+    tile("GPU per sheet", sec(sum((r) => r.gpu) / n, 1), `${sec(sum((r) => r.gpu) / pagesAll, 1)} per page`),
+    tile("Cost per sheet", costRate() > 0 ? money(gpuCost(sum((r) => r.gpu)) / n) : "–",
+         costRate() > 0 ? `${money(gpuCost(sum((r) => r.gpu)) / pagesAll)} per page · ${money(gpuCost(sum((r) => r.gpu)))} for all shown` : "set GPU_COST_PER_HOUR to see money"),
+  ].join("");
+  if (!rows.length) { $("sheets").innerHTML = `<tr><td class="empty">No sheets yet.</td></tr>`; return; }
+  const maxGpu = Math.max(...rows.map((r) => r.gpu), 0.001);
+  $("sheets").innerHTML = `<thead><tr><th>Sheet (thread)</th><th>Exam / student</th><th class="num">Pages</th><th class="num">OCR time</th><th class="num">OCR tokens</th>
+    <th class="num">AI time</th><th class="num">AI tokens in / out</th><th class="num">GPU</th><th style="width:14%"></th><th class="num">Cost</th><th class="num">Marks</th></tr></thead><tbody>` +
+    rows.map((r) => `<tr><td>${esc(r.key)}${r.ai.length > 1 ? ` <span class="muted">(${r.ai.length} evaluations)</span>` : ""}</td>
+      <td>${r.last ? `${esc(r.last.meta?.exam_id)} / ${esc(r.last.meta?.student_id)}` : '<span class="muted">OCR only</span>'}</td>
+      <td class="num">${int(r.pages)}</td><td class="num">${r.ocr.length ? sec(r.ocrSeconds, 1) : "–"}</td><td class="num">${r.ocr.length ? int(r.ocrTokens) : "–"}</td>
+      <td class="num">${r.ai.length ? sec(r.aiSeconds, 1) : "–"}</td><td class="num">${r.ai.length ? `${int(r.aiIn)} / ${int(r.aiOut)}` : "–"}</td>
+      <td class="num">${sec(r.gpu, 1)}</td>
+      <td><div class="bar-track" title="OCR ${esc(sec(r.ocrGpu))} · AI ${esc(sec(r.aiGpu))}"><div style="width:${(r.ocrGpu / maxGpu) * 100}%; background:var(--series-3)"></div><div style="width:${(r.aiGpu / maxGpu) * 100}%; background:var(--series-1); border-radius:0 4px 4px 0"></div></div></td>
+      <td class="num">${money(gpuCost(r.gpu))}</td><td class="num">${r.last?.result?.max != null ? `${r.last.result.score}/${r.last.result.max}` : "–"}</td></tr>`).join("") + "</tbody>";
+}
+
+// ── Controls ───────────────────────────────────────────────────────────────────
+$("refresh").addEventListener("click", refresh);
+document.querySelectorAll("nav.tabs button").forEach((b) => b.addEventListener("click", () => {
+  state.tab = b.dataset.tab;
+  document.querySelectorAll("nav.tabs button").forEach((x) => x.classList.toggle("active", x === b));
+  ["ai", "ocr", "sheets"].forEach((t) => ($(`tab-${t}`).hidden = t !== state.tab));
+}));
+$("auto").addEventListener("change", listen);
+$("filter-purpose").addEventListener("change", () => state.run && renderCalls(state.run));
+$("filter-text").addEventListener("input", () => state.run && renderCalls(state.run));
+$("token-save").addEventListener("click", () => { sessionStorage.setItem(TOKEN_KEY, $("token").value.trim()); refresh(); listen(); });
+$("download").addEventListener("click", () => {
+  if (!state.run) return;
+  const blob = new Blob([JSON.stringify(state.run, null, 2)], { type: "application/json" });
+  const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: `run-${state.run.run_id}.json` });
+  a.click(); URL.revokeObjectURL(a.href);
+});
+$("theme").addEventListener("click", () => {
+  const root = document.documentElement;
+  const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+  root.dataset.theme = dark ? "light" : "dark";
+});
+refresh(); listen();
+</script>
+</body>
+</html>
