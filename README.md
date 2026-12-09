@@ -94,6 +94,28 @@ python scripts/infer.py --adapter-path outputs/checkpoints/final \
     --student "Gravity pulls things down."
 ```
 
+## Evaluation service on the CPU or the GPU
+
+`pipeline6.py` (the evaluation API, port 8006) runs its model where `EVAL_DEVICE` says. Set it before
+the service starts:
+
+| `EVAL_DEVICE` | Runs on |
+|---------------|---------|
+| `auto` (default) | the GPU when this PyTorch can use one, otherwise the CPU |
+| `cpu` | the CPU, even on a machine with a GPU |
+| `gpu` | the GPU. The service stops at startup and says why when it cannot have one |
+
+```powershell
+$env:EVAL_DEVICE = "gpu"     # or "cpu"; Remove-Item Env:EVAL_DEVICE goes back to auto
+python -m uvicorn pipeline6:app --host 0.0.0.0 --port 8006
+```
+
+- The GPU needs the CUDA build of PyTorch in the Python that runs the service (see `requirements.txt`).
+  `python gpu_check.py` tells you whether this Python can use the GPU.
+- Marks do not depend on the device: the model runs in float32 on both (`GPU_DTYPE`, default `float32`).
+- `GET /health` shows `cuda` (the device in use) and `device_setting`.
+- The OCR server has the same switch, `OCR_DEVICE` (AI-OCR README).
+
 ## Configuration
 
 | Setting | Value | File |

@@ -74,10 +74,13 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import re
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import science_text
 
 SCHEMA = "viaexam.paper/v1"
 
@@ -805,11 +808,29 @@ def clean_ocr_markdown(text: str) -> str:
         line = re.sub(r"\*\*(.+?)\*\*", r"\1", line)
         line = re.sub(r"__(.+?)__", r"\1", line)
         line = re.sub(r"(?<![\w*])\*(?!\s)([^*\n]+?)(?<!\s)\*(?![\w*])", r"\1", line)
+        line = _unwrap_formula_label(line)
         line = re.sub(r"\s+", " ", line).strip()
         if line:
             seen_content = True
             out.append(line)
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+_FORMULA_LABEL = r"(?:Q\.?\s*)?(?:\d{1,3}|[ivxIVX]{1,4}|[a-hA-H])\s*[.):]{1,2}|\(\s*(?:[ivxIVX]{1,4}|[a-hA-H]|\d{1,2})\s*\)"
+
+
+def _unwrap_formula_label(line: str) -> str:
+    """A label the OCR wrote inside a formula, as a plain label: "$$\\text{ii) } |A| = …$$" →
+    "ii) |A| = …$$", "$$38) \\text{ i.) } 7/18$$" → "38) i.) 7/18$$" (else 37 (ii) and 38 were lost)."""
+    before = line
+    line = re.sub(rf"^\${{1,2}}\s*\\text\s*\{{\s*({_FORMULA_LABEL})\s*\}}\s*", r"\1 ", line)
+    line = re.sub(rf"^\${{1,2}}\s*(?=(?:{_FORMULA_LABEL})\s)", "", line)
+    line = re.sub(r"(?<=[.):])\s*\\text\s*\{\s*((?:[ivxIVX]{1,4}|[a-hA-H])\s*[.)]{1,2})\s*\}", r" \1", line)
+    if line != before and before.startswith("$") and not line.startswith("$"):
+        line = re.sub(r"\s*\${1,2}\s*$", "", line)   # the formula's closing "$$" goes with its opening one
+    # A stray circled digit before a part label ("① (b) R = …"): the label is what counts.
+    line = re.sub(r"^[①-⑳⓪❶-❿]\s*(?=\()", "", line)
+    return line
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -824,22 +845,65 @@ class AnswerSegment:
     end_line: int
     page: int = 1
     explicit: bool = True      # a label was written for it
+    # The part the student's label named, when the answer's content showed it answers another part
+    # (two answers labelled "(i)", or "(i)" written for the answer to (ii)).
+    moved_from: Optional[str] = None
+    # How the text was placed: "label" (the student's label), "content" (what the question paper
+    # says matches it: text under a question number without its part labels, a corrected label).
+    how: str = "label"
+    # The question number the student wrote, when the whole answer answers another question and was
+    # moved there (_renumber_by_content): "Q.23" for an answer numbered 23 that answers 26.
+    renumbered_from: Optional[str] = None
 
 
-_LEAD_WORD = (r"(?:question|ques|que|qn|q|ans(?:wer)?|उत्तर|प्रश्न|प्र|উত্তর|প্রশ্ন"
-              r"|السؤال|سؤال|الإجابة|الاجابة|إجابة|اجابة|الجواب|جواب)")
+# The OCR misspells the Hindi words for "question" / "answer" often — "परश्न 6.", "परश्चन 8:",
+# "पर्ययन 15." for "प्रश्न", "उतर" for "उत्तर" — and a whole sheet then fell under one question
+# (everything after "परश्न 6." was read as part of question 5). Any short word from प… to …न, or
+# उ… to …र, right before a question number is read as that word.
+_HI_QUESTION_OCR = r"प[ऀ-ॣॱ-ॿ]{1,5}?न"
+_HI_ANSWER_OCR = r"उ[ऀ-ॣॱ-ॿ]{0,4}?र"
+_Q_LEAD_WORD = (r"(?:question|ques|que|qn|q|प्रश्न|" + _HI_QUESTION_OCR + r"|प्र|প্রশ্ন|السؤال|سؤال)")
+_A_LEAD_WORD = (r"(?:sol(?:ution|n)?|ans(?:wer)?|उत्तर|" + _HI_ANSWER_OCR + r"|উত্তর"
+                r"|الإجابة|الاجابة|إجابة|اجابة|الجواب|جواب)")
+_LEAD_WORD = rf"(?:{_Q_LEAD_WORD}|{_A_LEAD_WORD})"
+# The separators students write between a question word and its number: none, or a run of
+# . : - ) ] — "Q5", "Q.5", "Q-5", "Q) 25.)", "Q.) 29.)". (Physics Final, Dec 2026: "Q) 25.)" was not
+# read, and the answers on pages 5–7 were cut up by content.) Shared with pipeline6's older parsers.
+Q_LEAD_SEP = r"[.:\-)\]]{0,3}"
+# After an answer word only one of . : - ("Ans) 3" may be the answer "3", not question 3).
+A_LEAD_SEP = r"[.:\-]?"
 # Arabic one-letter abbreviations, written right against the number: "س3" (سؤال), "ج3" (جواب).
 # Never with a separator: "ج- 5 سم" is part (ج), not the answer to question 5.
 _AR_LEAD_LETTER = r"(?:س|ج)"
 # The number a line starts with, with the word before it (if any) captured separately.
 _MAIN_RE = re.compile(
-    rf"^\s*(?:(?P<lead>{_LEAD_WORD})\s*[.:\-]?\s*|(?P<lead2>{_AR_LEAD_LETTER}) ?)?(?P<num>\d{{1,3}})(?!\d)",
+    rf"^\s*(?:(?P<lead>{_Q_LEAD_WORD})\s*{Q_LEAD_SEP}\s*|(?P<alead>{_A_LEAD_WORD})\s*{A_LEAD_SEP}\s*"
+    rf"|(?P<lead2>{_AR_LEAD_LETTER}) ?)?(?P<num>\d{{1,3}})(?!\d)",
     re.IGNORECASE,
 )
+# "q1 = 2 μC", "Q1/Q2 = tan 60°", "Q1Q2/r", "q1 - q2": a charge (a variable) at the start of a line
+# of working, not question 1 — what follows the number is an operator or another variable. A dash
+# before words is a label's ("Q1 - Photosynthesis is …", "Q1- (b)"), so only "- q2" counts.
+_VARIABLE_AFTER_RE = re.compile(r"^\s*(?:[=/+×*^<>≈≤≥∝]|-\s*[A-Za-z]\d|[A-Za-z]\d|,\s*[A-Za-z]\d)")
+# "Q) 1, R) 2" / "Q-4  S-1": the pairs of a match-the-column answer (rows P Q R S), not question 1.
+_MATCH_PAIRS_RE = re.compile(r"^\s*[PQRS]\s*[).:\-→=]+\s*\d{1,2}\s*[,;]?\s*[PQRS]\s*[).:\-→=]+\s*\d", re.IGNORECASE)
 _OR_WORD = r"(?:or|अथवा|أو|او)"
 _OR_LINE_RE = re.compile(rf"^\s*[(\[]?\s*{_OR_WORD}\s*[)\]]?\s*[.:\-]?\s*$", re.IGNORECASE)
-# One part label at the start of a text: "(a)", "(ii)", "a)", "ii.", "b:", "(A)".
-_SUB_RE = re.compile(r"^\s*(?:\(\s*(?P<p>[a-zA-Z]{1,5}|\d{1,2})\s*\)|(?P<b>[a-zA-Z]{1,5}|\d{1,2})\s*[).:](?=\s|$|\())\s*")
+# One part label at the start of a text: "(a)", "(ii)", "a)", "ii.", "b:", "(A)", "i.)", "(A.)".
+_SUB_RE = re.compile(r"^\s*(?:\(\s*(?P<p>[a-zA-Z]{1,5}|\d{1,2})\s*\.?\s*\)|(?P<b>[a-zA-Z]{1,5}|\d{1,2})\s*[).:]{1,2}(?=\s|$|\())\s*")
+# After a question number: "1.) D", "Q21.)", "5:-" — the separator the student wrote, whole.
+_NUMBER_SEP_RE = re.compile(r"^\s*[.):\-]{1,3}(?!\d)\s*")
+# "111)", "(11)": how the OCR reads a handwritten "iii)" / "(ii)" (see _parse_reference).
+_OCR_ROMAN_RE = re.compile(r"^(\s*\(?\s*)(1{2,3})(?=\s*[).:])")
+# "विकल्प (ii):", "Option (b)" — how the two alternatives of an OR question are often labelled.
+_ALT_WORD_RE = re.compile(r"^\s*(?:विकल्प|option|choice|alternative)\s*[-:.]?\s*(?=\(|[a-zA-Z]{1,3}\s*[).:])", re.IGNORECASE)
+# Section headings, never an answer: "Section - C", "SECTION B", "Part A", "खंड - ख (व्यावहारिक व्याकरण)".
+_SECTION_RE = re.compile(
+    r"^(?:section|part)\s*[-:–—]?\s*[a-z]\b"
+    r"|^(?:खंड|खण्ड|भाग)\s*[-:–—]?\s*[ऀ-ॿ]{1,2}(?=\s|$|\(|[.:])"
+    r"|^القسم\s+\S+",
+    re.IGNORECASE,
+)
 
 
 def _is_roman(s: str) -> bool:
@@ -862,28 +926,27 @@ def _child_for_token(parent: PaperNode, raw: str, strict: bool) -> Optional[Pape
     for c in parent.children:
         if c.token == tok:
             return c
-    ordinal: Optional[int] = None
+    ordinals: List[int] = []
     numbering = parent.numbering
     if tok.isdigit() and (numbering == "numeric" or (numbering == "roman" and parent.lang == "ar")):
-        ordinal = int(tok)   # an Arabic paper prints its Roman-numbered parts (1) (2) (3)
+        ordinals.append(int(tok))   # an Arabic paper prints its Roman-numbered parts (1) (2) (3)
     elif numbering == "roman" and _is_roman(tok):
-        ordinal = ROMAN_INDEX[tok] + 1
+        ordinals.append(ROMAN_INDEX[tok] + 1)
     elif numbering in ("alpha", "upper") and len(tok) == 1 and tok.isalpha():
-        ordinal = ord(tok) - 96
-    elif not strict:
+        ordinals.append(ord(tok) - 96)
+    if not strict:
+        # Another numbering than the paper's — also when the paper's own reading is out of range:
+        # "i" under parts (A) (B) is the first part, not the ninth (as "ii" already meant (b)).
         if tok.isdigit():
-            ordinal = int(tok)
-        elif _is_roman(tok):
-            ordinal = ROMAN_INDEX[tok] + 1
-        elif len(tok) == 1 and tok.isalpha():
-            ordinal = ord(tok) - 96
-    if ordinal and 1 <= ordinal <= len(parent.children):
-        return parent.children[ordinal - 1]
+            ordinals.append(int(tok))
+        if _is_roman(tok):
+            ordinals.append(ROMAN_INDEX[tok] + 1)
+        if len(tok) == 1 and tok.isalpha():
+            ordinals.append(ord(tok) - 96)
+    for ordinal in ordinals:
+        if 1 <= ordinal <= len(parent.children):
+            return parent.children[ordinal - 1]
     return None
-
-
-def _words(text: str) -> set:
-    return {w.lower() for w in re.findall(r"[^\W\d_]{3,}", fold_arabic(text or ""), re.UNICODE)} - _STOP
 
 
 _STOP = {"the", "and", "for", "are", "was", "with", "that", "this", "from", "what", "which", "how",
@@ -896,25 +959,248 @@ _STOP = {"the", "and", "for", "are", "was", "with", "that", "this", "from", "wha
          "عند", "بعد", "قبل", "كل", "او", "ثم", "لكن", "ايضا", "غير", "قد", "لقد", "انه", "انها", "ان", "الا"}
 
 
-def _overlap(node: PaperNode, text: str) -> float:
-    """Share of the node's words (question + model answer) found in `text`."""
-    ref = set()
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Comparing contents (which question a piece of writing answers)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# Python's \w does not match the vowel signs, virama and nukta of Hindi and the other Indic scripts,
+# so "लक्ष्मण के वचन" split into "लक", "ष", "मण"… and nothing written in Hindi could be compared.
+# Words are read here with those marks, then compared WITHOUT them ("प्रश्न" and the OCR's "परश्न"
+# are both "परशन"): OCR gets the marks wrong far more often than the letters. Nearly-equal words
+# also count ("सावधानी" / "भावधानी"), weighted by how rare the word is in the paper, so a word
+# every question uses ("लिखिए", "explain") decides nothing.
+
+# Indic letters, vowel signs, virama, nukta and nasal marks (U+0900–U+0D7F), without the dandas ।॥.
+_INDIC = "ऀ-ॣ०-ൿ"
+_TOKEN_RE = re.compile(rf"[\w{_INDIC}]+")
+_LATEX_INVERSE_RE = re.compile(r"\^\s*\{?\s*-\s*1\s*\}?")      # A^{-1}, \sin^{-1}  → "inv"
+_LATEX_CMD_RE = re.compile(r"\\([a-zA-Z]+)")
+# The OCR writes a formula in LaTeX ("2\text{CH}_3\text{CHO}", "H_2SO_4"), the paper as plain text
+# ("2CH3CHO", "H2SO4"): without the text wrappers and with the subscripts joined, both are one word
+# (Chemistry Mid Term, Dec 2026: no formula of the student's matched the paper's).
+_LATEX_WRAP_RE = re.compile(r"\\(?:text|mathrm|mathbf|mathit|textbf|textit|textrm|operatorname|rm|bf)\s*\{([^{}]*)\}")
+_LATEX_SUB_RE = re.compile(r"(?<=[A-Za-z0-9)\]])\s*_\s*(?:\{\s*([A-Za-z0-9]{1,3})\s*\}|([A-Za-z0-9]))")
+
+_TOKEN_STOP_WORDS = (
+    # English (two letters too: math tokens such as "dx", "ln" are kept)
+    "is of to in on at an as be by it or we if so do no up he she his her our you your all not but "
+    "the and for are was were with that this from what which how why who whom when where whose "
+    "answer answers question questions marks mark explain write give following any two three four five "
+    "its has have had will can could would should into also they them their there these those then than "
+    "find show prove evaluate compute calculate determine solve using use given let state define describe "
+    "name list each some such been being does done did very more most other same only both "
+    # Hindi (as written; compared without vowel signs)
+    "और है हैं था थी थे पर यह वह इस उस इन उन एक भी तो ही नहीं क्या कि जो लिए किया करते करना करने करके "
+    "होता होती होते होने जाता जाती जाते गया गई गए रहा रही रहे उत्तर प्रश्न लिखिए लिखें कीजिए दीजिए "
+    "आधार निम्नलिखित शब्दों लगभग किन्हीं किसी विकल्प सही उचित उपयुक्त चयन दिए गये अपने आप आपके "
+    "उनके उसके इसके सकते वाले वाली वाला द्वारा तथा एवं अथवा यदि जैसे कर हो कहा जब तब अब सब कुछ बहुत "
+    "पाठ प्रश्नों उत्तरों अंक "
+    # LaTeX layout words (the OCR writes formulas in LaTeX)
+    "begin end bmatrix pmatrix vmatrix matrix array cases left right text mathrm displaystyle quad "
+    "hline dfrac tfrac cdot ldots dots"
+)
+
+
+def _skeleton(word: str) -> str:
+    """A word without combining marks (Indic vowel signs, virama, nukta, anusvara; Arabic harakat)."""
+    return "".join(c for c in word if not unicodedata.category(c).startswith("M"))
+
+
+_TOKEN_STOP = {_skeleton(w).lower() for w in _TOKEN_STOP_WORDS.split()} | {_skeleton(w) for w in _STOP}
+
+
+def content_tokens(text: str) -> List[str]:
+    """The words of a text for comparing contents, in order: lower case, Arabic folded, Indic words
+    without their vowel signs, LaTeX commands as plain words ("\\frac" → "frac"), A^{2} → "a2",
+    A^{-1} → "ainv". Stop words, single letters and single digits are left out."""
+    s = fold_arabic(unicodedata.normalize("NFC", text or ""))
+    s = _LATEX_INVERSE_RE.sub("inv", s)
+    s = _LATEX_WRAP_RE.sub(r"\1", s)
+    s = _LATEX_SUB_RE.sub(lambda m: m.group(1) or m.group(2), s)
+    s = _LATEX_CMD_RE.sub(r" \1 ", s)
+    s = re.sub(r"[\^{}]", "", s)
+    out: List[str] = []
+    for raw in _TOKEN_RE.findall(s):
+        tok = _skeleton(raw).lower().strip("_")
+        if len(tok) < 2 or tok in _TOKEN_STOP:
+            continue
+        out.append(tok)
+    return out
+
+
+def _words(text: str) -> set:
+    return set(content_tokens(text))
+
+
+def _node_ref_text(node: PaperNode) -> str:
+    """What the question paper says for a node: its text, options, assertion / reason, match columns
+    (with its parts', for a question with parts). Never the model answer: answers are placed by the
+    question paper, and a wrong answer must not be pulled towards the question it resembles."""
+    bits: List[str] = []
     for n in walk_side(node):
-        ref |= _words(n.text) | _words(model_answer_text(n)) | _words(" ".join(n.options))
-    got = _words(text)
-    if not ref or not got:
+        bits.extend([n.text, n.assertion, n.reason, " ".join(n.options), " ".join(n.match_left), " ".join(n.match_right)])
+    return " ".join(b for b in bits if b)
+
+
+def paper_weights(roots: Sequence[PaperNode]) -> Dict[str, float]:
+    """How much each word of the paper says about which question an answer belongs to (inverse
+    document frequency over the leaves: a word in one question only weighs most)."""
+    docs = [set(content_tokens(_node_ref_text(leaf))) for leaf in leaves(roots)]
+    if not docs:
+        return {}
+    df: Dict[str, int] = {}
+    for d in docs:
+        for t in d:
+            df[t] = df.get(t, 0) + 1
+    n = len(docs)
+    return {t: math.log(1.0 + n / c) for t, c in df.items()}
+
+
+def _fuzzy_hit(tok: str, pool: set, pool_by_len: Dict[int, List[str]]) -> bool:
+    """`tok` is in the pool, or (4+ letters) a word of nearly the same spelling is ("भावधानी" for
+    "सावधानी": OCR swaps similar letters)."""
+    if tok in pool:
+        return True
+    if len(tok) < 4:
+        return False
+    for size in range(len(tok) - 2, len(tok) + 3):
+        for other in pool_by_len.get(size, ()):
+            sm = difflib.SequenceMatcher(None, tok, other, autojunk=False)
+            if sm.real_quick_ratio() >= 0.75 and sm.quick_ratio() >= 0.75 and sm.ratio() >= 0.75:
+                return True
+    return False
+
+
+_FRAC_RE = re.compile(r"\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}")
+
+
+def formula_grams(text: str, n: int = 4) -> set:
+    """Character n-grams of the formulas in a text (each with a digit or an operator): the same
+    formula typed in the paper ("\\dfrac{x - 1}{2} = \\dfrac{y - 2}{3}") and written by the
+    student ("(x-1)/2 = (y-2)/3") share them, words never do."""
+    s = (text or "").lower().replace("−", "-").replace("–", "-")
+    s = _FRAC_RE.sub(r"\1/\2", s)
+    s = _LATEX_CMD_RE.sub(" ", s)
+    s = re.sub(r"[^a-z0-9=+\-*/^.]", "", s)
+    return {s[i:i + n] for i in range(len(s) - n + 1) if re.search(r"[0-9=+\-*/^]", s[i:i + n])}
+
+
+def formula_containment(ref_text: str, text: str) -> float:
+    """Share of the formulas written in `text` that are also in `ref_text` (0 when `text` has
+    fewer than three formula grams)."""
+    got = formula_grams(text)
+    if len(got) < 3:
         return 0.0
-    return len(ref & got) / len(ref)
+    return len(got & formula_grams(ref_text)) / len(got)
+
+
+def content_similarity(ref_text: str, text: str, weights: Optional[Dict[str, float]] = None) -> float:
+    """How much of what `ref_text` (a question) says is found in `text` (an answer), 0–1: the
+    weighted share of its words, or of its formulas, whichever is higher."""
+    word_sim = _word_similarity(ref_text, text, weights)
+    ref_f = formula_grams(ref_text)
+    if len(ref_f) < 3:
+        return word_sim
+    got_f = formula_grams(text)
+    return max(word_sim, len(ref_f & got_f) / len(ref_f) if got_f else 0.0)
+
+
+def _word_similarity(ref_text: str, text: str, weights: Optional[Dict[str, float]] = None) -> float:
+    """Weighted share of the words of `ref_text` found in `text`, 0–1."""
+    ref = set(content_tokens(ref_text))
+    if not ref:
+        return 0.0
+    got = set(content_tokens(text))
+    if not got:
+        return 0.0
+    by_len: Dict[int, List[str]] = {}
+    for t in got:
+        by_len.setdefault(len(t), []).append(t)
+    default = max(weights.values()) if weights else 1.0
+    total = hit = 0.0
+    for t in ref:
+        w = weights.get(t, default) if weights else 1.0
+        total += w
+        if _fuzzy_hit(t, got, by_len):
+            hit += w
+    return hit / total if total else 0.0
+
+
+def _overlap(node: PaperNode, text: str, weights: Optional[Dict[str, float]] = None) -> float:
+    """How well `text` matches what the question paper says for `node` (0–1)."""
+    return content_similarity(_node_ref_text(node), text, weights)
+
+
+def _or_side(root: Optional[PaperNode], tok: Optional[str]) -> Optional[str]:
+    """"main" / "or" when `tok` names a side of a question with an OR alternative: students and
+    teachers label the alternatives "(a)" / "(b)", "(i)" / "(ii)", "विकल्प (i)" / "विकल्प (ii)"
+    ("Q22(b)", "26 a)", "32(a).").
+
+    A label that is a part of either side is that part, never a side: "(b)" on a question whose main
+    side has parts (a) (b). Otherwise sides with parts are named too — the CBSE layout
+    "19 (a) … OR (b) (i) … (ii) …" and "31 (a) (i) … OR (b) (i) …" (Physics Final, Dec 2026: 19's two
+    alternatives were read as one answer, the correct (b) scored 0 and "keep the better" never ran)."""
+    if root is None or tok is None or root.alternative is None:
+        return None
+    if root.type in ("mcq", "assertion_reason"):
+        return None   # there the letters are the options
+    t = tok.strip().lower()
+    side = "main" if t in ("a", "i") else "or" if t in ("b", "ii") else None
+    if side is None:
+        return None
+    # Numbered like a part deeper down ("(A)" where 31 (i) has parts (A) (B), "ii)" where a side has
+    # parts (i) (ii)): that part. A side's own parts count in any numbering.
+    style = "roman" if t in ("i", "ii") else ("upper" if tok.strip().isupper() else "alpha")
+    for s in (root, root.alternative):
+        for n in walk_side(s):
+            if n.children and (n is s or n.numbering == style) and _child_for_token(n, t, strict=True) is not None:
+                return None
+    return side
+
+
+_CHOICE_ONLY_RE = re.compile(r"[(\[]?\s*(?:[a-eA-E]|[कखगघ])\s*[)\].]?")
+
+
+def _choice_answer(root: PaperNode, text: str) -> bool:
+    """`text` is nothing but an objective answer for `root`: "C", "(c)", "c)", "True", "ख" — what
+    follows the number in a run of MCQ answers ("9.) C")."""
+    if not root.is_leaf or root.type not in ("mcq", "assertion_reason", "true_false"):
+        return False
+    t = text.strip()
+    if not t or len(t.split()) > 2:
+        return False
+    if root.type == "true_false":
+        return read_true_false(t) is not None
+    return bool(_CHOICE_ONLY_RE.fullmatch(t))
 
 
 class _Reader:
     """Where in the paper the student is while their sheet is read top to bottom."""
 
-    def __init__(self, roots: Sequence[PaperNode]):
+    def __init__(self, roots: Sequence[PaperNode], weights: Optional[Dict[str, float]] = None):
         self.by_number = {r.ordinal: r for r in roots}
         self.side: Optional[PaperNode] = None   # main or OR side of the current question
         self.node: Optional[PaperNode] = None   # deepest node reached
         self.list_no: Optional[int] = None      # last number read as a list item inside an answer
+        self.weights = weights if weights is not None else paper_weights(roots)
+        self.side_label = False                 # the last reference named a side: "(a)" / "(b)", "विकल्प (ii)"
+        self.head: Optional[Tuple[int, bool]] = None   # last line's question number: (number, read as a label)
+
+    def main_root(self) -> Optional[PaperNode]:
+        """The main side of the question the student is in."""
+        return self.by_number.get(self.side.ordinal) if self.side is not None else None
+
+    def enter_side(self, side: str) -> Optional[PaperNode]:
+        """Go to the main ("main") or OR ("or") side of the current question."""
+        main = self.main_root()
+        if main is None:
+            return None
+        target = main.alternative if side == "or" else main
+        if target is None:
+            return None
+        self.side = target
+        self.node = target
+        return target
 
     def main_of(self, node: PaperNode) -> PaperNode:
         return self.by_number.get(node.ordinal, node) if node.depth == 0 else node
@@ -987,38 +1273,107 @@ def _descend(node: PaperNode, tail: str) -> Tuple[PaperNode, str]:
             node, tail = second, tail[end:]
             continue
         node, tail = child, tail[end:]
-        tail = re.sub(r"^\s*[.):\-]\s*", "", tail)
+        tail = re.sub(r"^\s*[.):\-]{1,3}\s*", "", tail)
     return node, tail.strip()
 
 
-def _parse_reference(line: str, reader: _Reader, peek: str = "") -> Tuple[Optional[PaperNode], str, bool]:
+def number_is_a_value(lead: str, after: str, line: str = "") -> bool:
+    """The number written after `lead` belongs to the working, not a question label: a charge
+    "q1 = 2 μC" / "Q1/Q2 = …" (lead "q"), a final value "Ans: 12 V" / "Ans. 2.34 × 10^-12 m" (an
+    answer word), or the pairs of a match-the-column answer "Q) 1, R) 2" (rows P Q R S).
+    `after` is the text after the number, `line` the whole line. Every reader of question numbers
+    asks this (here and pipeline6._question_header_match), so they read the same labels."""
+    lead = (lead or "").strip()
+    if lead.lower() == "q" and (_VARIABLE_AFTER_RE.match(after) or _MATCH_PAIRS_RE.match(line or "")):
+        return True
+    return bool(lead) and bool(re.fullmatch(_A_LEAD_WORD, lead, re.IGNORECASE)) and science_text.looks_like_value(after)
+
+
+def _not_a_question_number(m: "re.Match[str]", line: str, reader: _Reader) -> bool:
+    """The number at the start of `line` (matched by _MAIN_RE) belongs to the working, not a label
+    (number_is_a_value), or names a row of the match question being answered."""
+    after = line[m.end():]          # `line` is stripped, as _MAIN_RE matched it
+    q_lead = m.group("lead")
+    if number_is_a_value(q_lead or m.group("alead") or "", after, line):
+        return True
+    if q_lead and q_lead.lower() == "q":
+        node = reader.node
+        if node is not None and node.is_leaf and node.type == "match":
+            return True   # "Q) 4" on its own line under a match question: row Q, column 4
+    return False
+
+
+def _drop_repeated_number(tail: str, number: int) -> str:
+    """The answer after a question number, without the same number written again: the OCR's own
+    list number then the student's label, "1. 1.) C" → "C" (Chemistry Mid Term, Dec 2026: all 16
+    multiple-choice letters were read as "1.) C", found no option and scored 0). Only a number
+    closed by "." or ")" with an answer after it: "1. 1.5 m", "5. 5 - 3 = 2" and an option number
+    written alone ("3. 3)") are kept."""
+    m = re.match(rf"^\s*(?:(?:{_Q_LEAD_WORD})\s*{Q_LEAD_SEP}\s*)?0*{number}\s*[.)]{{1,2}}(?=\s|$|\()\s*",
+                 tail, re.IGNORECASE)
+    if m and tail[m.end():].strip():
+        return tail[m.end():]
+    return tail
+
+
+def _parse_reference(line: str, reader: _Reader, peek: str = "",
+                     forced: Optional[int] = None) -> Tuple[Optional[PaperNode], str, bool]:
     """(node the line starts, rest of the line, "OR" seen).
 
     Recognises "5.", "Q5", "Ans 5:", "5(a)", "5 (b) (ii)", "5b(ii)", "5.a.ii", "(a)", "ii)",
     "5 OR", and a bare "OR". A part label is only taken when the paper has that part, so
     an MCQ answer like "(b) Ribosome" under a question without parts stays answer text.
-    `peek` is the next line, used when a bare number stands alone on its line."""
+    On a question whose OR alternative and main side have no parts, "(a)" / "(i)" names the
+    main side and "(b)" / "(ii)" the OR side ("Q22(b)", "26 a)", "विकल्प (ii):").
+    `peek` is the next line, used when a bare number stands alone on its line.
+    `forced`: the question this line's number really is (_renumber_by_content) — the line is read
+    as that question's label, whatever number the student wrote.
+    Sets reader.head to (number written, read as a question label) when the line starts with a
+    question number of the paper."""
     s = line.strip()
+    reader.side_label = False
+    reader.head = None
     if _OR_LINE_RE.match(s):
         return None, "", True
+    # "111) B.) …": the OCR's digits for the student's "iii)" — the part label, when the paper has no
+    # such question number and the question being answered has that part.
+    om = _OCR_ROMAN_RE.match(s)
+    if om and reader.side is not None and int(om.group(2)) not in reader.by_number:
+        roman = "i" * len(om.group(2))
+        if reader.resolve_part(roman) is not None:
+            s = s[:om.start(2)] + roman + s[om.end(2):]
 
     m = _MAIN_RE.match(s)
-    if m and int(m.group("num")) in reader.by_number:
+    if forced is not None and m is not None and forced in reader.by_number:
+        s = s[:m.start("num")] + str(forced) + s[m.end("num"):]
+        m = _MAIN_RE.match(s)
+    if m and int(m.group("num")) in reader.by_number and (forced is not None or not _not_a_question_number(m, s, reader)):
         number = int(m.group("num"))
-        lead = m.group("lead") or m.group("lead2")
+        lead = m.group("lead") or m.group("alead") or m.group("lead2")
         after = s[m.end():]
         root = reader.by_number[number]
-        sep = re.match(r"^\s*[.):\-](?!\d)\s*", after)
+        sep = _NUMBER_SEP_RE.match(after)
         or_m = re.match(rf"^\s*[(\[]?\s*{_OR_WORD}\s*[)\]]?(?=\s|$|[.:\-])\s*[.:\-]?\s*", after if not sep else after[sep.end():], re.IGNORECASE)
-        bracket = re.match(r"^\s*\(\s*([a-zA-Z]{1,5}|\d{1,2})\s*\)", after)
+        bracket = re.match(r"^\s*\(\s*([a-zA-Z]{1,5}|\d{1,2})\s*\.?\s*\)", after)
         attached = re.match(r"^([a-zA-Z]{1,5})(?=$|[\s().:\-])", after)
-        has_part = bool(bracket and _child_for_token(root, bracket.group(1), strict=False)) or \
-            bool(attached and _child_for_token(root, attached.group(1), strict=False)) or \
+        # "26 a) …", "34 b. …": a part label after a space, closed by a bracket or a dot.
+        spaced = None if (bracket or attached) else re.match(r"^\s+([a-zA-Z]{1,4})\s*[).]{1,2}(?=\s|$)", after)
+        label_m = bracket or attached or spaced
+        tok = label_m.group(1) if label_m else None
+        side = _or_side(root, tok)
+        # "19) a) …", "31.) (b) (i) …": the side label written after the number's own separator.
+        side_after_sep = None
+        if side is None and label_m is None and sep:
+            sm2 = _SUB_RE.match(after[sep.end():])
+            if sm2:
+                side = _or_side(root, sm2.group("p") or sm2.group("b"))
+                side_after_sep = sm2 if side is not None else None
+        has_part = side is not None or bool(tok and _child_for_token(root, tok, strict=False)) or \
             bool(attached and re.fullmatch(r"[a-zA-Z][ivx]{1,4}", attached.group(1), re.IGNORECASE))
-        alt = bool(or_m) and root.alternative is not None
+        alt = (bool(or_m) and root.alternative is not None) or side == "or"
         bare = not lead and not has_part and not alt
-        is_ref = bool(lead) or has_part or alt or bool(sep) or not after.strip()
-        if is_ref and bare and reader.side is not None:
+        is_ref = bool(lead) or has_part or alt or bool(sep) or not after.strip() or forced is not None
+        if is_ref and bare and reader.side is not None and forced is None:
             current = reader.side.ordinal
             text_after = (after[sep.end():] if sep else after).strip()
             probe = text_after or peek   # the next line only when the number stands alone
@@ -1026,21 +1381,37 @@ def _parse_reference(line: str, reader: _Reader, peek: str = "") -> Tuple[Option
             # sometimes answer out of order. A bare number that goes back, or continues such
             # a list, starts a question only if what follows reads like that question's answer.
             if number <= current or (reader.list_no is not None and number == reader.list_no + 1):
-                there = _overlap(root, probe)
-                is_ref = there >= 0.12 and there > _overlap(reader.node or reader.side, probe) + 0.05
+                if _choice_answer(root, text_after):
+                    is_ref = True   # "9.) C" in a run of MCQ answers written out of order
+                else:
+                    there = _overlap(root, probe, reader.weights)
+                    is_ref = there >= 0.12 and there > _overlap(reader.node or reader.side, probe, reader.weights) + 0.05
             if not is_ref:
                 reader.list_no = number
+        # A number written like a label ("25.) ii) …", "Q25") that the reader took as a list item may
+        # still be a question label (_renumber_by_content); "7A = [[21, 14] …" is working.
+        if is_ref or sep or lead:
+            reader.head = (number, is_ref)
         if is_ref:
             root_node = reader.enter(number, alt=alt)
             tail = after
-            if sep:
+            if side is not None and label_m is not None:
+                tail = re.sub(r"^\s*[.):\-]{1,3}\s*", "", after[label_m.end():])
+            elif side_after_sep is not None:
+                tail = after[sep.end():][side_after_sep.end():]
+            elif sep:
                 tail = after[sep.end():]
-            if or_m and alt:
+            if or_m and alt and side is None:
                 tail = (after[sep.end():] if sep else after)[or_m.end():]
+            tail = _drop_repeated_number(tail, number)
             node, tail = _descend(root_node, tail)
             reader.node = node
             return node, tail, alt
 
+    # "विकल्प (ii): …" under a question whose two alternatives have no parts: the label alone.
+    main = reader.main_root()
+    if main is not None and _or_side(main, "a") is not None:
+        s = _ALT_WORD_RE.sub("", s, count=1)
     sm = _SUB_RE.match(s)
     if sm and reader.side is not None:
         tok = sm.group("p") or sm.group("b")
@@ -1051,12 +1422,32 @@ def _parse_reference(line: str, reader: _Reader, peek: str = "") -> Tuple[Option
                 reader.node.parent if reader.node is not None and reader.node.parent is not None else reader.side)
             if parent is None or parent.numbering != "upper":
                 return None, s, False
+        side = _or_side(main, tok)
+        if side is not None:
+            node = reader.enter_side(side)
+            if node is not None:
+                reader.side_label = True
+                tail = re.sub(r"^\s*[.):\-]{1,3}\s*", "", s[sm.end():]).strip()
+                node, tail = _descend(node, tail)   # "b) i) R = …": part (i) of the OR side
+                reader.node = node
+                return node, tail, side == "or"
         node = reader.resolve_part(tok)
         if node is not None:
             node, tail = _descend(node, s[sm.end():])
             reader.node = node
             return node, tail, False
     return None, s, False
+
+
+def _statement_label(node: PaperNode, label: str) -> bool:
+    """An upper-case Roman label ("(IV)") printed in the question's own text or options: a
+    statement numbered in the question ("कथन (I), (III) और (IV) सही हैं"), not a part label."""
+    compact = re.sub(r"\s+", "", label)
+    if not re.fullmatch(r"\(?[IVX]{1,4}\)", compact):
+        return False
+    hay = re.sub(r"\s+", "", " ".join([node.text] + list(node.options)))
+    inner = compact.strip("()")
+    return f"({inner})" in hay or f"{inner})" in hay
 
 
 def _split_inline(start: PaperNode, rest: str, shown: Optional[str] = None) -> List[Tuple[PaperNode, str]]:
@@ -1093,6 +1484,8 @@ def _split_inline(start: PaperNode, rest: str, shown: Optional[str] = None) -> L
         if current.is_leaf and current.type in ("mcq", "assertion_reason") and len(tok) == 1 \
                 and read_option_choice(current, body) is None:
             continue   # "(a) the answer is (b)": that letter is the option chosen
+        if current.is_leaf and current.type in ("mcq", "assertion_reason") and _statement_label(current, m.group(1)):
+            continue   # "(C) कथन (I), (III) और (IV) सही हैं": the statements of the question, not part (iv)
         pieces.append((current, shown[piece_start:m.start()].strip(" ;,،")))
         current = target
         piece_start = m.end()
@@ -1118,13 +1511,45 @@ def _is_option_line(node: PaperNode, line: str) -> bool:
     return _similar(rest, options[idx]) >= 0.6 or any(_similar(rest, o) >= 0.8 for o in options) or len(rest.split()) <= 2
 
 
-def segment_answers(roots: Sequence[PaperNode], text: str) -> List[AnswerSegment]:
+def segment_answers(roots: Sequence[PaperNode], text: str, correct_labels: bool = True,
+                    weights: Optional[Dict[str, float]] = None) -> List[AnswerSegment]:
     """Split OCR text into answer segments, each labelled with the node it answers.
 
     Text before any recognised label, or after a number this paper has no question for,
-    is kept as an unlabelled segment (node_id None) for the content-based mapper."""
+    is kept as an unlabelled segment (node_id None) for the content-based mapper. Text written
+    under a question number without its part labels goes to the part it answers, and with
+    `correct_labels` a part label the question paper clearly contradicts is corrected
+    (_place_container_text, _correct_labels_by_content). With `correct_labels`, a whole answer
+    numbered as another question than the one it answers is first moved to that question, and an
+    earlier copy of an answer written again further down is dropped (_renumber_by_content)."""
     lines = clean_ocr_markdown(text).split("\n")
-    reader = _Reader(roots)
+    weights = weights if weights is not None else paper_weights(roots)
+    segments, heads = _read_sheet(roots, lines, weights)
+    if correct_labels:
+        moves, dropped = _renumber_by_content(roots, lines, heads, weights)
+        if moves or dropped:
+            segments, _ = _read_sheet(roots, lines, weights, {line: m[0] for line, m in moves.items()}, dropped)
+            for seg in segments:
+                for line, (_target, written, end) in moves.items():
+                    if line <= seg.start_line < end:
+                        seg.renumbered_from = f"Q.{written}"
+        segments = _split_at_unlabelled_questions(roots, segments, weights)
+    _place_container_text(roots, segments, weights)
+    if correct_labels:
+        _correct_labels_by_content(roots, segments, weights)
+    return segments
+
+
+def _read_sheet(roots: Sequence[PaperNode], lines: Sequence[str], weights: Dict[str, float],
+                renumber: Optional[Dict[int, int]] = None, dropped: Optional[set] = None
+                ) -> Tuple[List[AnswerSegment], List[Tuple[int, int, bool]]]:
+    """One reading of the sheet's lines, top to bottom (segment_answers): the answer segments, and
+    the lines that start with a question number of the paper — (line, number, read as a label).
+    `renumber`: {line: the question that line's number really is}; `dropped`: lines not read."""
+    renumber = renumber or {}
+    dropped = dropped or set()
+    reader = _Reader(roots, weights)
+    heads: List[Tuple[int, int, bool]] = []
     segments: List[AnswerSegment] = []
     cur: Optional[PaperNode] = None
     buf: List[str] = []
@@ -1132,10 +1557,13 @@ def segment_answers(roots: Sequence[PaperNode], text: str) -> List[AnswerSegment
     page = 1
     seg_page = 1
     explicit = False
+    seg_from_side = False   # the current segment was started by a side label ("(b)", "विकल्प (ii)")
 
     def flush(end: int) -> None:
         nonlocal buf
         body = "\n".join(buf).strip()
+        if not re.search(r"[^\W_]", body):
+            body = ""   # what a label left behind ("33. (A)." → "."): no answer
         if body or (cur is not None and explicit):
             segments.append(AnswerSegment(cur.id if cur is not None else None, body, start, max(end, start), seg_page, explicit))
         buf = []
@@ -1146,18 +1574,21 @@ def segment_answers(roots: Sequence[PaperNode], text: str) -> List[AnswerSegment
         if pm:
             page = int(pm.group(1))
             continue
+        if i in dropped:
+            continue
         if not stripped:
             if buf:
                 buf.append("")
             continue
-        if (re.match(r"^section\s*[-:]?\s*[a-z]\b", stripped, re.IGNORECASE)
-                or re.match(r"^القسم\s+\S+", stripped)) and len(stripped) < 40:
-            continue
+        if _SECTION_RE.match(stripped) and len(stripped) < 60:
+            continue   # "खंड - ख (व्यावहारिक व्याकरण)" was marked as the answer to 2 (v)
         # Read with Arabic labels / ordinals in the Latin form the reader knows; the answer text
         # kept is the student's own.
         parsed = _arabic_line_for_parsing(stripped)
         peek = next((l.strip() for l in lines[i + 1:i + 4] if l.strip() and not PAGE_MARKER_RE.match(l.strip())), "")
-        node, rest, saw_or = _parse_reference(parsed, reader, _arabic_line_for_parsing(peek))
+        node, rest, saw_or = _parse_reference(parsed, reader, _arabic_line_for_parsing(peek), renumber.get(i))
+        if reader.head is not None:
+            heads.append((i, reader.head[0], reader.head[1]))
         # The same tail in the student's own writing (labels keep their length, so it lines up).
         shown_rest = stripped[len(stripped) - len(rest):] if len(parsed) == len(stripped) and rest else rest
         if saw_or and node is None:
@@ -1173,6 +1604,14 @@ def segment_answers(roots: Sequence[PaperNode], text: str) -> List[AnswerSegment
                 buf.append(stripped)
                 reader.node = cur
                 continue
+            # "प्रश्न 12. विज्ञापन / बधाई संदेश" then "विकल्प (i): …": the short line after the question
+            # number, right before a side label, is the question's heading (it names both
+            # alternatives), not the first alternative's answer.
+            if (reader.side_label and not seg_from_side and cur is not None
+                    and node.ordinal == cur.ordinal and node.depth == cur.depth == 0):
+                heading = [b for b in buf if b.strip()]
+                if len(heading) == 1 and len(heading[0].split()) <= 8:
+                    buf = []
             flush(i - 1)
             pieces = _split_inline(node, rest, shown_rest)
             for k, (piece_node, piece_text) in enumerate(pieces):
@@ -1180,13 +1619,455 @@ def segment_answers(roots: Sequence[PaperNode], text: str) -> List[AnswerSegment
                     segments.append(AnswerSegment(piece_node.id, piece_text, i, i, page, True))
                 else:
                     cur, buf, start, seg_page, explicit = piece_node, ([piece_text] if piece_text else []), i, page, True
+                    seg_from_side = reader.side_label
                     reader.node = piece_node
             continue
         if not buf and cur is None:
             start, seg_page, explicit = i, page, False
         buf.append(stripped)
     flush(len(lines) - 1)
-    return segments
+    return segments, heads
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Whole answers under another question's number
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# Students number answers from another layout of the paper (another set, a sample paper), skip a
+# number, or answer out of order. Chemistry Mid Term, Dec 2026: from Section B on, every answer was
+# numbered 2–6 lower than the paper (17 → Q19 OR, 18 → Q20, … 33 → Q38), each was marked against the
+# question it was NOT answering, and the questions it answered were shown as unanswered.
+#
+# An answer is moved only on clear evidence from the question paper (never the model answer): much
+# more of another question is in it than of the one it is numbered as, that question has no answer
+# of its own, and no other free question fits about as well. Weaker evidence is enough when the
+# answer is moved by the same amount as the answer next to it (a numbering shifted by k). A moved
+# answer keeps its part labels, now read under the question it answers, and is flagged for the
+# teacher (AnswerSegment.renumbered_from).
+
+_RENUMBER_MIN_TOKENS = 6     # fewer words than this say too little about which question it answers
+_RENUMBER_MIN = 0.35         # share of the other question found in the answer
+_RENUMBER_MARGIN = 0.2       # … more than of the question it is numbered as
+_RENUMBER_GAP = 0.08         # … and more than of any other question it could go to
+_RENUMBER_OWN_MAX = 0.3      # an answer that fits its own number this well stays
+_SHIFT_MIN = 0.2             # with the same shift as its neighbour on the sheet
+_SHIFT_MARGIN = 0.1
+_SHIFT_SLACK = 0.05          # … the shifted question may be this much below the best one
+_LEAF_FULL_MASS = 30.0       # word weight from which a part's own words say as much as a whole question's
+_DUPLICATE_MIN_TOKENS = 12
+_DUPLICATE_SHARE = 0.9
+
+
+@dataclass
+class _Unit:
+    """One answer the student began with a question number: lines start … end - 1."""
+    start: int
+    end: int
+    number: int                  # the number written
+    soft: bool = False           # a number the first reading took as a list item of the answer before
+    objective: bool = False      # reads as an answer to the objective question it is numbered as
+    text: str = ""
+    tokens: List[str] = field(default_factory=list)
+    own: float = 0.0
+    cands: List[Tuple[float, int]] = field(default_factory=list)
+    target: Optional[int] = None
+
+
+def _unit_text(lines: Sequence[str], start: int, end: int) -> str:
+    """The answer on lines start … end - 1, without the question number on its first line."""
+    out: List[str] = []
+    for j in range(start, end):
+        line = lines[j].strip()
+        if j == start:
+            m = _MAIN_RE.match(line)
+            if m:
+                line = _NUMBER_SEP_RE.sub("", line[m.end():], count=1)
+        if not line or PAGE_MARKER_RE.match(line) or (_SECTION_RE.match(line) and len(line) < 60):
+            continue
+        out.append(line)
+    return "\n".join(out).strip()
+
+
+def _sides(root: PaperNode) -> List[PaperNode]:
+    return [root] + ([root.alternative] if root.alternative is not None else [])
+
+
+class _Fit:
+    """How much of each question is found in a piece of writing (content_similarity): the better of
+    its two alternatives, as a whole or one part at a time — a part's own words count fully only
+    when they say enough (a five-word part matches any answer about its topic)."""
+
+    def __init__(self, roots: Sequence[PaperNode], weights: Dict[str, float]):
+        self.weights = weights
+        default = max(weights.values()) if weights else 1.0
+        self.refs: Dict[int, List[Tuple[str, float]]] = {}
+        for root in roots:
+            refs: List[Tuple[str, float]] = []
+            for side in _sides(root):
+                refs.append((_node_ref_text(side), 1.0))
+                for leaf in walk_side(side):
+                    if leaf.is_leaf and leaf is not side:
+                        ref = _node_ref_text(leaf)
+                        mass = sum(weights.get(t, default) for t in set(content_tokens(ref)))
+                        refs.append((ref, min(1.0, mass / _LEAF_FULL_MASS)))
+            self.refs[root.ordinal] = refs
+
+    def __call__(self, number: int, text: str) -> float:
+        return max((content_similarity(ref, text, self.weights) * k for ref, k in self.refs.get(number, [])), default=0.0)
+
+
+def _token_share(a: Sequence[str], b: Sequence[str]) -> float:
+    """Share of the words of `a` found in `b` as copied runs (three words or more in the same order):
+    a passage written twice, not two answers that use the same words here and there."""
+    if not a or not b:
+        return 0.0
+    blocks = difflib.SequenceMatcher(None, list(a), list(b), autojunk=False).get_matching_blocks()
+    return sum(bl.size for bl in blocks if bl.size >= 3) / len(a)
+
+
+def _reads_as_objective(root: PaperNode, text: str) -> bool:
+    """`text` is an answer of the kind objective question `root` asks: an option it picks, true /
+    false, match pairs (a written explanation may follow)."""
+    if not root.is_leaf or root.type not in OBJECTIVE_TYPES:
+        return False
+    if root.type in ("mcq", "assertion_reason"):
+        return read_option_choice(root, text) is not None
+    if root.type == "true_false":
+        return read_true_false(text) is not None
+    if root.type == "match":
+        return bool(read_match_pairs(root, text))
+    return len(content_tokens(text)) < _DUPLICATE_MIN_TOKENS   # a filled-in blank is short
+
+
+def _renumber_by_content(roots: Sequence[PaperNode], lines: Sequence[str], heads: Sequence[Tuple[int, int, bool]],
+                         weights: Dict[str, float]) -> Tuple[Dict[int, Tuple[int, int, int]], set]:
+    """Which whole answers go to another question than the number written on them says, and which
+    earlier copies of an answer are not read (see the comment above). Returns ({first line: (question
+    it answers, number written, end line)}, lines dropped)."""
+    by_number = {r.ordinal: r for r in roots}
+    hard = [(line, number) for line, number, is_label in heads if is_label]
+    if not hard:
+        return {}, set()
+    soft = [(line, number) for line, number, is_label in heads if not is_label]
+    fit = _Fit(roots, weights)
+
+    def best_of(text: str, exclude: int = 0) -> Tuple[float, int]:
+        return max(((fit(r.ordinal, text), r.ordinal) for r in roots if r.ordinal != exclude), default=(0.0, 0))
+
+    # Units: from each question label to the next. A number the first reading took for a list item
+    # ("25.) ii) …" written after 26) starts a unit of its own when what follows it answers another
+    # question than what comes before it — never inside a numbered list ("1. … 2. …").
+    units: List[_Unit] = []
+    for k, (line, number) in enumerate(hard):
+        end = hard[k + 1][0] if k + 1 < len(hard) else len(lines)
+        inner_numbers = {n for l, n in soft if line < l < end}
+        cut = line
+        pieces: List[Tuple[int, int, bool]] = []    # (start line, number, soft)
+        for s_line, s_number in [(l, n) for l, n in soft if line < l < end]:
+            if s_number == number or s_number - 1 in inner_numbers or s_number + 1 in inner_numbers:
+                continue
+            nxt = next((l for l, n in soft if l > s_line and l < end), end)
+            before, after = _unit_text(lines, cut, s_line), _unit_text(lines, s_line, nxt)
+            if len(content_tokens(after)) < _RENUMBER_MIN_TOKENS:
+                continue
+            b_score, b_q = best_of(before)
+            a_score, a_q = best_of(after)
+            if a_q != b_q and a_score >= _SHIFT_MIN and a_score - fit(b_q, after) >= _SHIFT_MARGIN:
+                pieces.append((s_line, s_number, True))
+                cut = s_line
+        starts = [(line, number, False)] + pieces
+        for j, (s_line, s_number, is_soft) in enumerate(starts):
+            s_end = starts[j + 1][0] if j + 1 < len(starts) else end
+            units.append(_Unit(s_line, s_end, s_number, soft=is_soft))
+    for u in units:
+        u.text = _unit_text(lines, u.start, u.end)
+        u.tokens = content_tokens(u.text)
+
+    # An answer written again further down (a crossed-out draft, then the fair copy; Chemistry Mid
+    # Term page 8): the earlier copy is not read, so it is neither marked twice nor taken as the
+    # answer to another question.
+    dropped: set = set()
+    gone: set = set()
+    for i, u in enumerate(units):
+        if len(u.tokens) < _DUPLICATE_MIN_TOKENS:
+            continue
+        if any(_token_share(u.tokens, v.tokens) >= _DUPLICATE_SHARE for v in units[i + 1:]):
+            gone.add(i)
+            dropped.update(range(u.start, u.end))
+
+    holders: Dict[int, set] = {}
+    for i, u in enumerate(units):
+        if i not in gone and not u.soft and u.text:
+            holders.setdefault(u.number, set()).add(i)
+    pending: set = set()
+    for i, u in enumerate(units):
+        if i in gone or len(u.tokens) < _RENUMBER_MIN_TOKENS:
+            continue
+        # "Answer: (A) For a bright fringe …" under an MCQ reads as that MCQ's answer: it moves only on
+        # clear evidence ("17.) (B) i) Scandium and titanium …": the "(B)" was the OR side of Q19).
+        u.objective = _reads_as_objective(by_number[u.number], u.text)
+        u.own = fit(u.number, u.text)
+        u.cands = sorted(((fit(r.ordinal, u.text), r.ordinal) for r in roots
+                          if r.ordinal != u.number and not (r.is_leaf and r.type in OBJECTIVE_TYPES)), reverse=True)
+        if u.own < _RENUMBER_OWN_MAX and u.cands and u.cands[0][0] >= _SHIFT_MIN:
+            pending.add(i)
+
+    comparable = [i for i, u in enumerate(units) if i not in gone and len(u.tokens) >= _RENUMBER_MIN_TOKENS]
+
+    def shifted(i: int, q: int) -> bool:
+        """The nearest comparable answer before or after this one was moved by the same amount."""
+        k = q - units[i].number
+        pos = comparable.index(i)
+        for j in (pos - 1, pos + 1):
+            if 0 <= j < len(comparable):
+                v = units[comparable[j]]
+                if v.target is not None and v.target - v.number == k:
+                    return True
+        return False
+
+    def state(q: int, i: int, final: bool) -> str:
+        others = holders.get(q, set()) - {i}
+        if not others:
+            return "free"
+        return "wait" if not final and others & pending else "held"
+
+    def decide(i: int, final: bool) -> Optional[object]:
+        u = units[i]
+        free: List[Tuple[float, int]] = []
+        for score, q in u.cands:
+            if score < _SHIFT_MIN:
+                break
+            st = state(q, i, final)
+            if st == "wait":
+                return "wait"
+            if st == "free":
+                free.append((score, q))
+        if not free:
+            return None
+        top, top_q = free[0]
+        second = free[1][0] if len(free) > 1 else 0.0
+        if top >= _RENUMBER_MIN and top - u.own >= _RENUMBER_MARGIN and top >= 2 * u.own and top - second >= _RENUMBER_GAP:
+            return top_q
+        if u.objective:
+            return None
+        for score, q in free:
+            if top - score > _SHIFT_SLACK:
+                break
+            if shifted(i, q) and score - u.own >= _SHIFT_MARGIN and score >= 1.5 * u.own:
+                return q
+        return None
+
+    def move(i: int, q: int) -> None:
+        u = units[i]
+        u.target = q
+        pending.discard(i)
+        holders.get(u.number, set()).discard(i)
+        holders.setdefault(q, set()).add(i)
+
+    for final in (False, True):
+        changed = True
+        while changed:
+            changed = False
+            for i in sorted(pending, key=lambda j: -(units[j].cands[0][0] - units[j].own)):
+                if i not in pending:
+                    continue
+                q = decide(i, final)
+                if isinstance(q, int):
+                    move(i, q)
+                    changed = True
+    moves = {u.start: (u.target, u.number, u.end) for u in units if u.target is not None}
+    return moves, dropped
+
+
+# Parts whose answers are compared with the question by their words. Very short answers (one word,
+# a sentence changed as told) and objective ones say too little, or repeat their question.
+_CONTENT_CHECKED_TYPES = {"short_answer", "long_answer", "subjective", "numerical"}
+
+
+def _root_number(node_id: Optional[str]) -> Optional[int]:
+    m = re.match(r"Q\.(\d+)", node_id or "")
+    return int(m.group(1)) if m else None
+
+
+def _line_evidence(ref_text: str, line: str, weights: Optional[Dict[str, float]]) -> float:
+    """How strongly one line of an answer reads like a question: its words, or the share of its
+    formulas printed in the question."""
+    return max(content_similarity(ref_text, line, weights), formula_containment(ref_text, line))
+
+
+def _split_at_unlabelled_questions(roots: Sequence[PaperNode], segments: List[AnswerSegment],
+                                   weights: Optional[Dict[str, float]]) -> List[AnswerSegment]:
+    """An answer whose number the OCR lost ("27." read as "Ex.", "35.)" as "35.7") runs on inside
+    the answer before it. A question with no answer at all, numbered between that answer's
+    question and the next answer's, is looked for in it: where the lines start to match what the
+    question paper says for the missing question (and no longer the one they are under), the
+    answer is split and the rest goes to the missing question. Returns the new segment list."""
+    index = node_index(roots)
+    by_number = {r.ordinal: r for r in roots}
+
+    def has_text(root: PaperNode) -> bool:
+        return any(s.node_id and s.text.strip() and (s.node_id == root.id or s.node_id.startswith(root.id + "."))
+                   for s in segments)
+
+    out: List[AnswerSegment] = []
+    for k, seg in enumerate(segments):
+        node = index.get(seg.node_id) if seg.node_id else None
+        lines = seg.text.split("\n")
+        number = _root_number(seg.node_id)
+        if node is None or number is None or sum(1 for l in lines if l.strip()) < 4:
+            out.append(seg)
+            continue
+        nxt = next((_root_number(s.node_id) for s in segments[k + 1:] if s.node_id and s.text.strip()), None)
+        upper = nxt if nxt is not None and nxt > number else max(by_number) + 1
+        gaps = [by_number[n] for n in sorted(by_number) if number < n < upper and not has_text(by_number[n])]
+        current, cur_lines = seg, lines
+        for gap in gaps:
+            gap_ref, own_ref = _node_ref_text(gap), _node_ref_text(index[current.node_id])
+            filled = [j for j, l in enumerate(cur_lines) if l.strip()]
+            # Per line: how much more it reads like the missing question than the one it is under.
+            lean = [_line_evidence(gap_ref, cur_lines[j], weights) - _line_evidence(own_ref, cur_lines[j], weights)
+                    for j in filled]
+            suffix = [0.0] * (len(filled) + 1)
+            for pos in range(len(filled) - 1, -1, -1):
+                suffix[pos] = suffix[pos + 1] + lean[pos]
+            best_pos: Optional[int] = None
+            best_key: Tuple[float, int, int] = (0.0, 0, 0)
+            for pos in range(1, len(filled)):
+                j = filled[pos]
+                line = cur_lines[j].strip()
+                label_like = bool(re.match(r"^[^\w\s]*\w{1,4}[.):•\-]", line))
+                # A split starts a paragraph, or a line that begins like a lost label ("Ex.", "35.7 •").
+                if cur_lines[j - 1].strip() and not label_like:
+                    continue
+                # The point after which the lines read most like the missing question; on a tie, a
+                # line that looks like a lost label, then the later line.
+                key = (round(suffix[pos], 3), int(label_like), pos)
+                if suffix[pos] > 0.3 and key > best_key:
+                    best_pos, best_key = pos, key
+            if best_pos is None:
+                continue
+            rest = "\n".join(cur_lines[j] for j in filled[best_pos:])
+            there = content_similarity(gap_ref, rest, weights)
+            if there < 0.25 or there - content_similarity(own_ref, rest, weights) < 0.15:
+                continue
+            best_j = filled[best_pos]
+            head = "\n".join(cur_lines[:best_j]).strip()
+            tail = "\n".join(cur_lines[best_j:]).strip()
+            if not head or not tail:
+                continue
+            current.text = head
+            out.append(current)
+            current = AnswerSegment(gap.id, tail, current.start_line + best_j, seg.end_line, current.page,
+                                    explicit=False, how="content")
+            cur_lines = tail.split("\n")
+        out.append(current)
+    return out
+
+
+def _place_container_text(roots: Sequence[PaperNode], segments: List[AnswerSegment],
+                          weights: Optional[Dict[str, float]]) -> None:
+    """Text written under a question (or part) number before any of its part labels — "37) The
+    conditions give …" then "(ii) …", "iii) A cofactors …" for an "attempt any one" of (a) / (b) —
+    belongs to one of its parts: the part the question paper says it answers, or the only part
+    not answered yet before the next label. A heading ("अपठित काव्यांश") followed by the first
+    part's label stays where it is. Changes `segments` in place."""
+    index = node_index(roots)
+    answered = {s.node_id for s in segments
+                if s.node_id and s.text.strip() and s.node_id in index and index[s.node_id].is_leaf}
+    # Rounds: a placement can settle another one ("ii)" written for 31 (i)(B) moves first, then the
+    # text under 31 (i) is the answer to the one part of (i) left, (A)).
+    for _round in range(3):
+        moved = False
+        for k, seg in enumerate(segments):
+            node = index.get(seg.node_id) if seg.node_id else None
+            if node is None or node.is_leaf or not seg.text.strip():
+                continue
+            candidates = [leaf for leaf in walk_side(node) if leaf.is_leaf and leaf.id not in answered]
+            nxt = next((s for s in segments[k + 1:] if s.node_id and s.explicit), None)
+            nxt_node = index.get(nxt.node_id) if nxt is not None else None
+            inside = nxt_node is not None and nxt_node.id.startswith(node.id + ".")
+            before = [leaf for leaf in candidates if not inside or leaf.order < nxt_node.order]
+            target = _cousin_it_answers(node, seg.text, before, answered, weights)
+            if target is None and not before:
+                continue   # a heading: the next label is the first part
+            if target is None:
+                scored = sorted(((content_similarity(_node_ref_text(leaf), seg.text, weights), leaf) for leaf in before),
+                                key=lambda x: -x[0])
+                best_score, best = scored[0]
+                second = scored[1][0] if len(scored) > 1 else 0.0
+                if inside and len(before) == 1:
+                    target = before[0]                  # the only part before the next label
+                elif best_score >= 0.15 and best_score >= second + 0.05 and (node.attempt_any == 1 or len(before) == 1):
+                    target = best                       # "attempt any one": the part the paper says it answers
+                elif best_score >= 0.25 and best_score >= second + 0.1:
+                    target = best
+            if target is not None:
+                seg.moved_from, seg.node_id, seg.how = seg.node_id, target.id, "content"
+                answered.add(target.id)
+                moved = True
+        if not moved:
+            break
+
+
+# Moving text under a part label to ANOTHER part of the question takes clear evidence: the paper
+# says it answers that part well, and much better than any part the student's label names.
+_COUSIN_MIN = 0.5
+_COUSIN_MARGIN = 0.25
+
+
+def _cousin_it_answers(node: PaperNode, text: str, own: Sequence[PaperNode], answered: set,
+                       weights: Optional[Dict[str, float]]) -> Optional[PaperNode]:
+    """A written-answer part of the same question (same side), outside `node`, with no answer yet,
+    that `text` clearly answers instead of `node`'s own parts — "ii) Decreasing frequency …
+    the bulb glows brighter" under 31 has parts (i)(A) (i)(B) (ii)(A)…: the student's "ii)" was
+    31 (i)(B), not 31 (ii) (Physics Final, Dec 2026)."""
+    side_root = node
+    while side_root.parent is not None:
+        side_root = side_root.parent
+    cousins = [leaf for leaf in walk_side(side_root)
+               if leaf.is_leaf and leaf.id not in answered and not leaf.id.startswith(node.id + ".")
+               and leaf.type in _CONTENT_CHECKED_TYPES]
+    if not cousins:
+        return None
+    own_best = max((content_similarity(_node_ref_text(leaf), text, weights) for leaf in own), default=0.0)
+    best_score, best = max(((content_similarity(_node_ref_text(leaf), text, weights), leaf) for leaf in cousins),
+                           key=lambda x: x[0])
+    if best_score >= _COUSIN_MIN and best_score >= own_best + _COUSIN_MARGIN:
+        return best
+    return None
+
+
+def _correct_labels_by_content(roots: Sequence[PaperNode], segments: List[AnswerSegment],
+                               weights: Optional[Dict[str, float]]) -> None:
+    """A part label the student got wrong — "(i)" written for the answer to (ii), two answers both
+    labelled "(i)" — is corrected when the question paper clearly says the answer belongs to another
+    part of the same question that has no answer of its own. Only written answers long enough to
+    compare (_CONTENT_CHECKED_TYPES, 6+ words). Changes `segments` in place."""
+    index = node_index(roots)
+    by_leaf: Dict[str, List[AnswerSegment]] = {}
+    for s in segments:
+        if s.node_id and s.text.strip():
+            by_leaf.setdefault(s.node_id, []).append(s)
+    for seg in segments:
+        node = index.get(seg.node_id) if seg.node_id else None
+        if node is None or not node.is_leaf or node.parent is None or node.type not in _CONTENT_CHECKED_TYPES:
+            continue
+        if len(content_tokens(seg.text)) < 6:
+            continue
+        siblings = [c for c in node.parent.children if c.is_leaf and c.type in _CONTENT_CHECKED_TYPES and c is not node]
+        own = content_similarity(_node_ref_text(node), seg.text, weights)
+        best: Optional[PaperNode] = None
+        best_score = 0.0
+        for sib in siblings:
+            if any(o is not seg for o in by_leaf.get(sib.id, [])):
+                continue   # that part has its own answer
+            score = content_similarity(_node_ref_text(sib), seg.text, weights)
+            if score > best_score:
+                best, best_score = sib, score
+        if best is not None and best_score >= 0.2 and best_score >= own + 0.15:
+            by_leaf[node.id] = [o for o in by_leaf.get(node.id, []) if o is not seg]
+            by_leaf.setdefault(best.id, []).append(seg)
+            seg.moved_from, seg.node_id, seg.how = seg.node_id, best.id, "content"
 
 
 def texts_by_node(segments: Sequence[AnswerSegment]) -> Dict[str, str]:
@@ -1224,12 +2105,27 @@ def _at_position(root: PaperNode, path: List[int]) -> Optional[PaperNode]:
     return node
 
 
-def resolve_or_choices(roots: Sequence[PaperNode], segments: List[AnswerSegment]) -> Dict[str, str]:
-    """For each question with an OR: the side the student answered ("main", "or" or "both").
+def _move_side(segs: List[AnswerSegment], src: PaperNode, dst: PaperNode) -> None:
+    """Put answers written under one side of an OR on the other (parts matched by position)."""
+    for s in segs:
+        path = _position(src, s.node_id)
+        target = _at_position(dst, path) if path is not None else None
+        if target is not None:
+            s.moved_from, s.node_id, s.how = s.node_id, target.id, "content"
 
-    When the student did not write "OR", the answers under the question's number are
-    compared with both alternatives and moved to the side they match better (the parts
-    are matched by position, so Q.5.b ↔ Q.5.or.b)."""
+
+def resolve_or_choices(roots: Sequence[PaperNode], segments: List[AnswerSegment],
+                       weights: Optional[Dict[str, float]] = None) -> Dict[str, str]:
+    """For each question with an OR: the side the student answered ("main", "or" or "both"), or
+    "none" when neither side has an answer (the main side is then the one shown, never with "the
+    student answered the other alternative").
+
+    The answers are compared with what the question paper says for both alternatives and moved
+    to the side they clearly match better (the parts are matched by position, so Q.5.b ↔
+    Q.5.or.b): when the student did not write "OR" (or wrote "(i)" for the second alternative,
+    as on many Hindi sheets), and — with a wider margin — when the label says OR but the
+    content is the main question's."""
+    weights = weights if weights is not None else paper_weights(roots)
     choices: Dict[str, str] = {}
     for root in roots:
         alt = root.alternative
@@ -1240,18 +2136,19 @@ def resolve_or_choices(roots: Sequence[PaperNode], segments: List[AnswerSegment]
         on_alt = [s for s in mine if s.node_id == alt_prefix or s.node_id.startswith(alt_prefix + ".")]
         on_main = [s for s in mine if s not in on_alt]
         main_text = " ".join(s.text for s in on_main).strip()
-        if not mine:
-            choices[root.id] = "main"
-        elif on_alt and main_text:
+        alt_text = " ".join(s.text for s in on_alt).strip()
+        if not main_text and not alt_text:
+            choices[root.id] = "none"
+        elif alt_text and main_text:
             choices[root.id] = "both"
-        elif on_alt:
-            choices[root.id] = "or"
-        elif _overlap(alt, main_text) > _overlap(root, main_text) + 0.05:
-            for s in on_main:
-                path = _position(root, s.node_id)
-                target = _at_position(alt, path) if path is not None else None
-                if target is not None:
-                    s.node_id = target.id
+        elif alt_text:
+            if _overlap(root, alt_text, weights) > _overlap(alt, alt_text, weights) + 0.15:
+                _move_side(on_alt, alt, root)
+                choices[root.id] = "main"
+            else:
+                choices[root.id] = "or"
+        elif _overlap(alt, main_text, weights) > _overlap(root, main_text, weights) + 0.05:
+            _move_side(on_main, root, alt)
             choices[root.id] = "or"
         else:
             choices[root.id] = "main"
@@ -1271,7 +2168,8 @@ def apply_key_text(roots: Sequence[PaperNode], key_text: str, overwrite: bool = 
     leaves it filled. Leaves that already have a typed key keep it unless `overwrite`."""
     if not key_text or not key_text.strip():
         return {}
-    found = texts_by_node(segment_answers(roots, key_text))
+    # A teacher's labels are taken as written: model answers need not repeat their question's words.
+    found = texts_by_node(segment_answers(roots, key_text, correct_labels=False))
     index = node_index(roots)
     applied: Dict[str, str] = {}
     for node_id, text in found.items():
@@ -1348,7 +2246,12 @@ def _strip_answer_label(text: str) -> str:
 def read_option_choice(node: PaperNode, text: str) -> Optional[int]:
     """The option (0-based) a written answer picks: "(b)", "b)", "Option B", "Ans: b",
     "ख", or the option's own text. None when unclear or when several options are picked."""
+    # A separator the label left behind (") D" from "1.) D") is not part of the answer, nor the
+    # question's own number written again ("1.) C" under question 1).
     s = _strip_answer_label(text)
+    if node.depth == 0:
+        s = _drop_repeated_number(s, node.ordinal)
+    s = re.sub(r"^[\s).:\-–]+(?=\S)", "", s)
     if not s:
         return None
     n_opts = len(node.options) if node.type == "mcq" and node.options else 4
@@ -1384,20 +2287,59 @@ def read_option_choice(node: PaperNode, text: str) -> Optional[int]:
                 break
     if len(picked) == 1:
         return picked[0]
+    # "(a) is wrong because … Answer: (c)": the student's own statement of the answer settles it.
+    explicit = _stated_choice(s, n_opts)
     if len(picked) > 1:
-        return None
+        return explicit
+    if explicit is not None:
+        return explicit
+    # Physics / chemistry: the working first, the option at its end — "… I = 3/(5+10) = 0.2 A (C)."
+    trailing = re.search(r"\(\s*([a-zA-Z])\s*\)[\s.,;:!]*$", s)
+    if trailing and 0 <= ord(trailing.group(1).lower()) - 97 < n_opts:
+        return ord(trailing.group(1).lower()) - 97
     options = node.options if node.type == "mcq" else assertion_reason_options(node)
     if not options:
         return None
-    ns = _norm(s)
-    contained = [i for i, o in enumerate(options) if len(_norm(o)) >= 3 and re.search(rf"(?<!\w){re.escape(_norm(o))}(?!\w)", ns)]
+    ns = _norm(science_text.plain_science(s))
+    normed = [_norm(science_text.plain_science(o)) for o in options]
+    contained = [i for i, o in enumerate(normed) if len(o) >= 3 and re.search(rf"(?<!\w){re.escape(o)}(?!\w)", ns)]
     if len(contained) == 1:
         return contained[0]
     scores = [_similar(s, o) for o in options]
     ranked = sorted(range(len(options)), key=lambda i: scores[i], reverse=True)
     if scores[ranked[0]] >= 0.8 and (len(ranked) == 1 or scores[ranked[0]] - scores[ranked[1]] >= 0.15):
         return ranked[0]
+    if node.type == "mcq":
+        return _option_by_value(options, s)
     return None
+
+
+# "Answer (D)", "Ans: c", "correct option is (b)", "उत्तर (ग)" is not covered here (Hindi letters above).
+_STATED_CHOICE_RE = re.compile(
+    r"(?:\bans(?:wer)?s?\b|\bcorrect\s+(?:option|answer|choice)\b)\s*(?:is\b)?\s*[:.\-=]?\s*\(?\s*([a-zA-Z])\s*\)?(?![A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+def _stated_choice(s: str, n_opts: int) -> Optional[int]:
+    """The option the student states as the answer anywhere in `s`; the last statement when they
+    corrected themselves. None when there is none."""
+    found = [ord(m.group(1).lower()) - 97 for m in _STATED_CHOICE_RE.finditer(s)]
+    found = [i for i in found if 0 <= i < n_opts]
+    return found[-1] if found else None
+
+
+def _option_by_value(options: Sequence[str], answer: str) -> Optional[int]:
+    """The one option whose value the answer's final value is: options "0·3 A" "0·6 A" "0·2 A" "0",
+    answer "… I = 3/15 = 0.2 A" → (c). Units and prefixes count (2 μF = 2 × 10^-6 F)."""
+    values = [science_text.option_value(o) for o in options]
+    if sum(v is not None for v in values) < 2:
+        return None
+    student = science_text.final_quantity(answer)
+    if student is None:
+        return None
+    hits = [i for i, v in enumerate(values) if v is not None and science_text.same_value(student, v)]
+    return hits[0] if len(hits) == 1 else None
 
 
 _TF_EXPLICIT = re.compile(
@@ -1524,6 +2466,7 @@ _RULE_TEXT = {
         "chose": "Chose {chosen}; the correct option is {right}.",
         "option_ok": "Correct option.",
         "option_wrong": "Incorrect option. The correct answer is {right}.",
+        "option_unread": "The option chosen could not be read; your teacher will check it.",
         "tf_reason": "Answered {said}; the statement is {expected}.",
         "tf_ok": "Correct.",
         "tf_wrong": "Incorrect. The statement is {expected}.",
@@ -1540,6 +2483,7 @@ _RULE_TEXT = {
         "chose": "اختار الطالب {chosen}؛ والإجابة الصحيحة {right}.",
         "option_ok": "إجابة صحيحة.",
         "option_wrong": "إجابة غير صحيحة. الإجابة الصحيحة هي {right}.",
+        "option_unread": "تعذّرت قراءة الخيار المختار؛ سيراجعه المعلم.",
         "tf_reason": "أجاب الطالب «{said}»؛ والعبارة {expected}.",
         "tf_ok": "إجابة صحيحة.",
         "tf_wrong": "إجابة غير صحيحة. العبارة {expected}.",
@@ -1561,8 +2505,10 @@ def rule_text(node: PaperNode, key: str, **values: Any) -> str:
 
 
 def grade_objective(node: PaperNode, student_answer: str) -> Optional[ObjectiveGrade]:
-    """Deterministic marks for an objective leaf, or None when the model should decide
-    (no structured key, or an answer that cannot be read with certainty)."""
+    """Deterministic marks for an objective leaf, or None when the model should decide (no
+    structured key, or a True/False, match or blank answer that cannot be read with certainty).
+    An MCQ / assertion-reason choice that cannot be read gets 0 with a low confidence (< 0.5):
+    the evaluator then sends it to the teacher ("Needs Review"), never to the model."""
     marks = float(node.marks or 0.0)
     ans = (student_answer or "").strip()
     if not ans or marks <= 0:
@@ -1572,7 +2518,26 @@ def grade_objective(node: PaperNode, student_answer: str) -> Optional[ObjectiveG
     if node.type in ("mcq", "assertion_reason") and key.correct_option is not None:
         choice = read_option_choice(node, ans)
         if choice is None:
-            return None
+            # A lone letter that is not one of the options ("E" on a four-option question): the
+            # OCR misread a handwritten letter. No marks by rule, flagged — never a model's guess.
+            lone = re.fullmatch(r"[(\[]?\s*([a-zA-Z])\s*[)\].]?", re.sub(r"^[\s).:\-–]+", "", ans))
+            n_opts = len(node.options) if node.type == "mcq" and node.options else 4
+            if lone and ord(lone.group(1).lower()) - 97 >= n_opts:
+                letter = lone.group(1).upper()
+                return ObjectiveGrade(
+                    score=0.0, max_marks=marks, method=f"rule_{node.type}", confidence=0.4,
+                    reasoning=f"Option ({letter}) is not one of this question's options — the OCR may have misread "
+                              f"the handwritten letter; please check it on the sheet.",
+                    feedback=rule_text(node, "option_wrong", right=option_label(node, key.correct_option)),
+                )
+            # No option can be read from the answer: no marks by rule, flagged for the teacher —
+            # never the model's guess (it marked a stray "Answer (D" correct against key (a)).
+            return ObjectiveGrade(
+                score=0.0, max_marks=marks, method=f"rule_{node.type}", confidence=0.3,
+                reasoning=f"Could not read which option the student chose — please check the answer on the sheet "
+                          f"(the correct option is {option_label(node, key.correct_option)}).",
+                feedback=rule_text(node, "option_unread"),
+            )
         correct = choice == key.correct_option
         right = option_label(node, key.correct_option)
         return ObjectiveGrade(
@@ -1706,7 +2671,8 @@ def aggregate(roots: Sequence[PaperNode], scores: Dict[str, LeafScore],
         else:
             chosen = main
         other = node if chosen is alt else node.alternative
-        mark_uncounted(walk_side(other), "OR: the other alternative counts")
+        mark_uncounted(walk_side(other), "OR: neither alternative was answered" if not (main.answered or alt.answered)
+                       else "OR: the other alternative counts")
         main.chosen = alt.chosen = "or" if chosen is alt else "main"
         return chosen
 

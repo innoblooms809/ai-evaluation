@@ -1,5 +1,5 @@
 """
-telemetry.py — what each evaluation cost in tokens, time and memory (the data behind GET /dashboard).
+telemetry.py — what each evaluation cost in tokens, time and memory (the data behind GET /report).
 
 Every model call records what it was for (purpose), the LangGraph agent and the question it
 belongs to, tokens in (text + image) and out, its reply limit and whether the reply hit it, the
@@ -11,9 +11,11 @@ and keeps how long each agent took, what the run held in memory (its LangGraph s
 snapshot taken at the end.
 
 The last TELEMETRY_KEEP_RUNS runs stay in memory. Each finished run is also appended to
-logs/telemetry/runs-YYYY-MM-DD.jsonl (TELEMETRY_SAVE=false turns that off; files older than
-TELEMETRY_KEEP_DAYS are removed), so the dashboard keeps its history across restarts. Prompts
-and replies are kept only with TELEMETRY_SAVE_TEXT=true (they hold student answers).
+logs/telemetry/runs-YYYY-MM-DD.jsonl (TELEMETRY_SAVE=false turns that off), so the report keeps its
+history across restarts. Files dated more than TELEMETRY_KEEP_DAYS days ago (default 14; 0 keeps them
+all) are deleted when the server starts and when a new day begins. Prompts and replies are kept only
+with TELEMETRY_SAVE_TEXT=true (they hold student answers). The settings come from the environment
+or .env.local; a trailing "# note" is ignored and a value that is not valid means the default.
 
 Pure Python; torch and psutil are used when present. Nothing here may break an evaluation.
 """
@@ -30,18 +32,20 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional
+
+from log_files import env_flag, env_int, env_text, remove_older_than
 
 logger = logging.getLogger("pipeline6.telemetry")
 
 _ROOT = Path(__file__).resolve().parent
-KEEP_RUNS = max(1, int(os.getenv("TELEMETRY_KEEP_RUNS", "100")))
-SAVE = os.getenv("TELEMETRY_SAVE", "true").strip().lower() != "false"
-SAVE_TEXT = os.getenv("TELEMETRY_SAVE_TEXT", "false").strip().lower() == "true"
-DIR = Path(os.getenv("TELEMETRY_DIR", str(_ROOT / "logs" / "telemetry")))
-KEEP_DAYS = max(1, int(os.getenv("TELEMETRY_KEEP_DAYS", "14")))
+KEEP_RUNS = env_int("TELEMETRY_KEEP_RUNS", 100, minimum=1)
+SAVE = env_flag("TELEMETRY_SAVE", True)
+SAVE_TEXT = env_flag("TELEMETRY_SAVE_TEXT", False)
+DIR = Path(env_text("TELEMETRY_DIR") or _ROOT / "logs" / "telemetry")
+KEEP_DAYS = env_int("TELEMETRY_KEEP_DAYS", 14, minimum=0)    # 0: saved files are never deleted
 TEXT_CHARS = 1500
 OUTSIDE_KEEP = 200
 # Local models have no per-token bill: a call costs the GPU time it used. Set the price of one GPU
@@ -160,6 +164,9 @@ class RunRecord:
     memory: Dict[str, Any] = dataclasses.field(default_factory=dict)
     error: str = ""
     trace_id: str = ""                   # LangSmith trace, when tracing is on
+    # CPU seconds this process used while the run went on, the average cores that is, and whether
+    # another run overlapped it (then the CPU time is shared between them): see _resources.
+    resources: Dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 _lock = threading.RLock()
@@ -170,6 +177,7 @@ _profile: Dict[str, Any] = {}
 _cache_reporters: Dict[str, Callable[[], List[Dict[str, Any]]]] = {}
 
 _version = 0                             # +1 when a run starts or finishes (the dashboard listens)
+_cpu_at_start: Dict[str, float] = {}     # run id → this process's CPU seconds when the run started
 
 
 def version() -> int:
@@ -221,12 +229,60 @@ def agent(name: str) -> Iterator[None]:
                                    "seconds": round(time.time() - t0, 3), "ok": ok})
 
 
+def process_cpu_seconds() -> Optional[float]:
+    """CPU seconds (user + system, all threads) this process has used so far; None without psutil."""
+    try:
+        import psutil
+        t = psutil.Process().cpu_times()
+        return float(t.user + t.system)
+    except Exception:
+        return None
+
+
+def _resources(run: RunRecord, now: Optional[float] = None) -> Dict[str, Any]:
+    """What the run cost the CPU: the process's CPU seconds between its start and end (or now),
+    the average number of cores that kept busy, the memory at the end, and the other runs that
+    overlapped it — their work is in the same CPU seconds, so then the figure is not this run's alone."""
+    start_cpu = _cpu_at_start.get(run.run_id)
+    end = run.ended_at or now or time.time()
+    out: Dict[str, Any] = {}
+    cpu_now = process_cpu_seconds()
+    if start_cpu is not None and cpu_now is not None:
+        wall = max(end - run.started_at, 1e-6)
+        out["cpu_s"] = round(cpu_now - start_cpu, 1)
+        out["cores_avg"] = round((cpu_now - start_cpu) / wall, 2)
+    with _lock:
+        # A run with no end that is not running (the server stopped during it) has no known span.
+        others = [r.run_id for r in _runs.values()
+                  if r.run_id != run.run_id and (r.ended_at is not None or r.status == "running")
+                  and r.started_at < end and (r.ended_at or time.time()) > run.started_at]
+    out["overlapped_runs"] = others
+    out["logical_cpus"] = os.cpu_count()
+    return out
+
+
+def live_resources(run_id: str) -> Dict[str, Any]:
+    """A run's CPU figures: saved ones when it has finished, else measured up to now."""
+    run = get_run(run_id, load=False)
+    if run is None:
+        return {}
+    if run.status != "running":
+        return dict(run.resources)
+    try:
+        return _resources(run, time.time())
+    except Exception:
+        return {}
+
+
 def start_run(run_id: str, kind: str = "evaluation", **meta: Any) -> "contextvars.Token":
     """Start collecting the calls made in this context (and the threads it hands work to)."""
     _ensure_history()
     run = RunRecord(run_id=run_id, kind=kind, started_at=time.time(),
                     meta={k: v for k, v in meta.items() if v is not None and v != ""})
+    cpu = process_cpu_seconds()
     with _lock:
+        if cpu is not None:
+            _cpu_at_start[run_id] = cpu
         _runs[run_id] = run
         _runs.move_to_end(run_id)
         _trim()
@@ -259,6 +315,12 @@ def finish_run(run_id: str, token: Optional["contextvars.Token"] = None, *, stat
         run.result = result or {}
         run.state = snapshot_state
         run.memory = snapshot_memory
+    try:
+        run.resources = _resources(run)
+    except Exception as e:
+        logger.warning(f"[Telemetry] Could not measure the run's CPU time: {e}")
+    with _lock:
+        _cpu_at_start.pop(run_id, None)
     _save(run)
     _bump()
     return run
@@ -595,7 +657,7 @@ def run_to_dict(run: RunRecord, with_calls: bool = True) -> Dict[str, Any]:
             "seconds": round((run.ended_at or time.time()) - run.started_at, 2),
             "meta": dict(run.meta), "counters": dict(run.counters), "result": dict(run.result),
             "error": run.error, "trace_id": run.trace_id,
-            "summary": summarize(run),
+            "summary": summarize(run), "resources": dict(run.resources),
         }
         if with_calls:
             data.update({
@@ -616,6 +678,7 @@ def _run_from_dict(data: Dict[str, Any]) -> RunRecord:
     run.agents = data.get("agents") or []
     run.state = data.get("state") or []
     run.memory = data.get("memory") or {}
+    run.resources = data.get("resources") or {}
     if run.status == "running":
         run.status = "interrupted"   # the server stopped while it ran
     return run
@@ -661,10 +724,73 @@ def list_runs(limit: int = 50) -> List[Dict[str, Any]]:
     return out
 
 
+def all_runs() -> List[RunRecord]:
+    """Every run in memory, newest first (the report builds its rows from these)."""
+    _ensure_history()
+    with _lock:
+        return list(reversed(_runs.values()))
+
+
+def delete_runs(run_ids: Optional[List[str]] = None, everything: bool = False) -> int:
+    """Delete finished runs from memory and from the saved files: the ones named, or with
+    everything=True every finished run (also the saved ones too old to be in memory).
+    A run still going on is never deleted. Returns how many runs were deleted."""
+    _ensure_history()
+    with _lock:
+        running = {k for k, r in _runs.items() if r.status == "running"}
+        if everything:
+            doomed = {k for k in _runs if k not in running}
+        else:
+            doomed = {k for k in (run_ids or []) if k not in running}
+        removed = {k for k in list(_runs) if k in doomed}
+        for k in removed:
+            _runs.pop(k, None)
+        if SAVE and DIR.is_dir():
+            for f in sorted(DIR.glob("runs-*.jsonl")):
+                try:
+                    lines = f.read_text(encoding="utf-8").splitlines()
+                    kept = []
+                    for line in lines:
+                        try:
+                            rid = json.loads(line).get("run_id")
+                        except Exception:
+                            rid = None
+                        if (everything and rid not in running) or (rid is not None and rid in doomed):
+                            if rid:
+                                removed.add(rid)
+                            continue
+                        kept.append(line)
+                    if len(kept) != len(lines):
+                        if kept:
+                            tmp = f.with_suffix(".jsonl.tmp")
+                            tmp.write_text("".join(x + "\n" for x in kept), encoding="utf-8")
+                            os.replace(tmp, f)
+                        else:
+                            f.unlink(missing_ok=True)
+                except Exception as e:
+                    logger.warning(f"[Telemetry] Could not delete runs from {f}: {e}")
+    _bump()
+    return len(removed)
+
+
 def outside_calls() -> Dict[str, Any]:
     with _lock:
         calls = list(_outside)
     return {"summary": aggregate(calls), "calls": [dataclasses.asdict(c) for c in calls[-50:]]}
+
+
+_cleaned_on: Optional[str] = None     # the day old files were last deleted
+
+
+def _remove_old_files() -> None:
+    """Delete the saved files dated more than KEEP_DAYS days ago (none with KEEP_DAYS=0)."""
+    global _cleaned_on
+    today = datetime.now().strftime("%Y-%m-%d")
+    with _lock:
+        _cleaned_on = today
+        removed = remove_older_than(DIR, "runs-", ".jsonl", KEEP_DAYS, today=today)
+    if removed:
+        logger.info(f"[Telemetry] Deleted {removed} saved file(s) older than {KEEP_DAYS} days (TELEMETRY_KEEP_DAYS)")
 
 
 def _save(run: RunRecord) -> None:
@@ -676,12 +802,14 @@ def _save(run: RunRecord) -> None:
         line = json.dumps(run_to_dict(run), ensure_ascii=False, default=str)
         with _lock, open(DIR / f"runs-{day}.jsonl", "a", encoding="utf-8") as f:
             f.write(line + "\n")
+        if _cleaned_on != datetime.now().strftime("%Y-%m-%d"):   # a new day: old files go
+            _remove_old_files()
     except Exception as e:
         logger.warning(f"[Telemetry] Could not save run {run.run_id}: {e}")
 
 
 def _ensure_history() -> None:
-    """Once per process: load the newest saved runs and remove files older than KEEP_DAYS."""
+    """Once per process: delete the files older than KEEP_DAYS days, then load the newest saved runs."""
     global _history_loaded
     if _history_loaded:
         return
@@ -692,11 +820,8 @@ def _ensure_history() -> None:
         if not SAVE or not DIR.is_dir():
             return
         try:
-            cutoff = (datetime.now() - timedelta(days=KEEP_DAYS)).strftime("%Y-%m-%d")
+            _remove_old_files()
             files = sorted(DIR.glob("runs-*.jsonl"))
-            for f in files:
-                if f.stem[5:] < cutoff:
-                    f.unlink(missing_ok=True)
             loaded: List[RunRecord] = []
             for f in reversed([f for f in files if f.exists()]):
                 lines = f.read_text(encoding="utf-8").splitlines()

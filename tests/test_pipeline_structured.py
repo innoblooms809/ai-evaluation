@@ -195,27 +195,85 @@ def test_a_failed_key_read_is_not_remembered(monkeypatch):
     assert p.fill_missing_keys_with_model(p.ps.parse_paper(copy.deepcopy(TWO_PART_PAPER)), "Osmosis is water moving.") == 0
     assert not p._KEY_EXTRACTION_CACHE              # the next student asks again
 
+    key = "Osmosis is the movement of water through a membrane.\nDiffusion is particles spreading out from a crowded place."
+
     def reader(prompt, image_paths=None, max_new_tokens=1024):
         if "MODEL ANSWER SHEET" in prompt:
-            ids = re.findall(r"^- (\S+) \(", prompt, re.MULTILINE)
-            return json.dumps({"answers": [{"question_id": i, "answer_text": f"Answer for {i}"} for i in ids]})
+            return json.dumps({"answers": _key_lines_for(prompt, key)})
         return fake_generate(prompt, image_paths, max_new_tokens)
 
     monkeypatch.setattr(p, "generate_with_vl", reader)
     roots = p.ps.parse_paper(copy.deepcopy(TWO_PART_PAPER))
-    assert p.fill_missing_keys_with_model(roots, "Osmosis is water moving.") == 2
+    assert p.fill_missing_keys_with_model(roots, key) == 2
     assert all(leaf.answer.text and leaf.answer.source == "uploaded" for leaf in p.ps.leaves(roots))
+    assert [leaf.answer.text.split()[0] for leaf in p.ps.leaves(roots)] == ["Osmosis", "Diffusion"]
+
+
+def _key_lines_for(prompt, key):
+    """A fake key reader: for each part asked, the key sheet's line about its topic."""
+    out = []
+    for qid, question in re.findall(r"^- (\S+) \([^)]*\): (.*)$", prompt, re.MULTILINE):
+        topic = re.search(r"What is (\w+)", question).group(1).lower()
+        line = next((ln for ln in key.split("\n") if ln.lower().startswith(topic)), "")
+        if line:
+            out.append({"question_id": qid, "answer_text": line})
+    return out
 
 
 def test_one_part_asked_and_one_answer_under_another_name(monkeypatch):
+    key = "Osmosis is water moving across a membrane. Diffusion is particles spreading out evenly."
+
     def reader(prompt, image_paths=None, max_new_tokens=1024):
         if "MODEL ANSWER SHEET" in prompt:
             asked = re.search(r"^- \S+ \([^)]*\): (.*)$", prompt, re.MULTILINE).group(1)
-            return json.dumps({"answers": [{"question_id": "Q1", "answer_text": f"Model answer to: {asked}"}]})
+            topic = "Osmosis" if "osmosis" in asked.lower() else "Diffusion"
+            sentence = next(s for s in key.split(". ") if s.startswith(topic))
+            return json.dumps({"answers": [{"question_id": "Q1", "answer_text": sentence}]})
         return fake_generate(prompt, image_paths, max_new_tokens)
 
     monkeypatch.setattr(p, "generate_with_vl", reader)
     roots = p.ps.parse_paper(copy.deepcopy(TWO_PART_PAPER))
-    assert p.fill_missing_keys_with_model(roots, "Osmosis is water moving. Diffusion is particles spreading.") == 2
+    assert p.fill_missing_keys_with_model(roots, key) == 2
     texts = [leaf.answer.text for leaf in p.ps.leaves(roots)]
     assert "osmosis" in texts[0].lower() and "diffusion" in texts[1].lower()
+
+
+def test_a_key_the_model_writes_itself_is_dropped(monkeypatch):
+    # The key sheet says nothing about diffusion: an answer the model makes up is not the teacher's.
+    key = "Osmosis is the movement of water through a semi-permeable membrane."
+
+    def reader(prompt, image_paths=None, max_new_tokens=1024):
+        if "MODEL ANSWER SHEET" in prompt:
+            return json.dumps({"answers": [
+                {"question_id": "Q.1", "answer_text": "Osmosis is the movement of water through a semi permeable membrane"},
+                {"question_id": "Q.2", "answer_text": "Diffusion is the net movement of particles from high to low concentration."},
+            ]})
+        return fake_generate(prompt, image_paths, max_new_tokens)
+
+    monkeypatch.setattr(p, "generate_with_vl", reader)
+    roots = p.ps.parse_paper(copy.deepcopy(TWO_PART_PAPER))
+    assert p.fill_missing_keys_with_model(roots, key) == 1
+    q1, q2 = p.ps.leaves(roots)
+    assert q1.answer.text == key                     # the teacher's own words from the sheet
+    assert q2.answer.is_empty()
+
+
+def test_placed_key_is_kept_on_disk_for_the_next_students(monkeypatch, tmp_path):
+    monkeypatch.setattr(p, "KEY_MAP_CACHE_DIR", str(tmp_path))
+    key = "Osmosis is the movement of water through a membrane.\nDiffusion is particles spreading out from a crowded place."
+    asked = []
+
+    def reader(prompt, image_paths=None, max_new_tokens=1024):
+        if "MODEL ANSWER SHEET" in prompt:
+            asked.append(prompt)
+            return json.dumps({"answers": _key_lines_for(prompt, key)})
+        return fake_generate(prompt, image_paths, max_new_tokens)
+
+    monkeypatch.setattr(p, "generate_with_vl", reader)
+    assert p.fill_missing_keys_with_model(p.ps.parse_paper(copy.deepcopy(TWO_PART_PAPER)), key) == 2
+    calls = len(asked)
+    p._KEY_EXTRACTION_CACHE.clear()                  # a restart: memory is gone, the file is not
+    roots = p.ps.parse_paper(copy.deepcopy(TWO_PART_PAPER))
+    assert p.fill_missing_keys_with_model(roots, key) == 2
+    assert len(asked) == calls and list(tmp_path.glob("*.json"))   # not asked again
+    assert p.ps.leaves(roots)[1].answer.text.startswith("Diffusion")

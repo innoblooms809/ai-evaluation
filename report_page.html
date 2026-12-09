@@ -1,0 +1,670 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ViaExam — evaluation report: OCR + AI</title>
+<!--
+  Served by pipeline6.py at GET /report (GET /dashboard leads here). Reads GET /report/data,
+  listens to GET /telemetry/stream, deletes with POST /report/clear.
+  Every figure comes from what the OCR server and the evaluator measured; a figure that was not
+  recorded is shown as "not recorded", never estimated. No external scripts or fonts.
+  When the server runs with INTERNAL_API_TOKEN, the page asks for it once (kept for this tab only).
+-->
+<style>
+  .viz-root {
+    color-scheme: light;
+    --page: #f9f9f7; --surface-1: #fcfcfb; --surface-2: #f3f2ee;
+    --text-primary: #0b0b0b; --text-secondary: #52514e; --text-muted: #898781;
+    --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11,11,11,0.10);
+    --ocr: #2a78d6;       /* series 1 — OCR */
+    --ai: #eb6834;        /* series 2 — AI marking */
+    --idle: #c3c2b7;      /* waiting between the two (not a series hue) */
+    --good: #0ca30c; --warning: #fab219; --critical: #d03b3b;
+    --success-text: #006300; --critical-text: #b42323; --warning-text: #8a5a00;
+    --row-hover: rgba(42,120,214,0.07); --selected: rgba(42,120,214,0.12);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) .viz-root {
+      color-scheme: dark;
+      --page: #0d0d0d; --surface-1: #1a1a19; --surface-2: #222220;
+      --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #898781;
+      --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
+      --ocr: #3987e5; --ai: #d95926; --idle: #4a4a46;
+      --success-text: #0ca30c; --critical-text: #e66767; --warning-text: #fab219;
+      --row-hover: rgba(57,135,229,0.10); --selected: rgba(57,135,229,0.18);
+    }
+  }
+  :root[data-theme="dark"] .viz-root {
+    color-scheme: dark;
+    --page: #0d0d0d; --surface-1: #1a1a19; --surface-2: #222220;
+    --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #898781;
+    --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
+    --ocr: #3987e5; --ai: #d95926; --idle: #4a4a46;
+    --success-text: #0ca30c; --critical-text: #e66767; --warning-text: #fab219;
+    --row-hover: rgba(57,135,229,0.10); --selected: rgba(57,135,229,0.18);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body.viz-root { background: var(--page); color: var(--text-primary);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; background: var(--page); border-bottom: 1px solid var(--border);
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 10px 20px; }
+  header h1 { font-size: 16px; margin: 0 8px 0 0; font-weight: 650; white-space: nowrap; }
+  .muted { color: var(--text-muted); } .secondary { color: var(--text-secondary); }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--surface-1); font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .spacer { flex: 1; }
+  button, select, input { font: inherit; color: inherit; background: var(--surface-1); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 10px; }
+  button { cursor: pointer; } button:hover { background: var(--surface-2); }
+  button.danger { color: var(--critical-text); border-color: color-mix(in srgb, var(--critical) 45%, transparent); }
+  main { padding: 16px 20px 40px; display: grid; gap: 16px; max-width: 1500px; margin: 0 auto; }
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+  .card h2 { font-size: 13px; margin: 0 0 2px; font-weight: 650; }
+  .card h3 { font-size: 12.5px; margin: 14px 0 6px; font-weight: 650; color: var(--text-secondary); }
+  .card .sub { font-size: 12px; color: var(--text-muted); margin: 0 0 10px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  @media (max-width: 1100px) { .grid-3, .grid-2 { grid-template-columns: minmax(0, 1fr); } }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
+  .tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+  .tile .label { font-size: 12px; color: var(--text-secondary); display: flex; align-items: center; gap: 6px; }
+  .tile .value { font-size: 22px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .tile .note { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+  th { font-weight: 600; color: var(--text-secondary); white-space: nowrap; position: sticky; top: 0; background: var(--surface-1); }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  tbody tr:hover { background: var(--row-hover); }
+  tr.selected { background: var(--selected) !important; }
+  tr.clickable { cursor: pointer; }
+  .scroll { max-height: 520px; overflow: auto; }
+  .scroll-sm { max-height: 300px; overflow: auto; }
+  .status { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--text-secondary); margin: 0 0 8px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 12px; height: 12px; border-radius: 3px; display: inline-block; flex: none; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; font-size: 12.5px; }
+  .kv > div:nth-child(odd) { color: var(--text-secondary); }
+  .kv .nr { color: var(--text-muted); font-style: italic; }
+  .bar { height: 14px; border-radius: 4px; display: flex; gap: 2px; overflow: hidden; min-width: 2px; }
+  .bar > div { height: 100%; }
+  .bar > div:first-child { border-radius: 4px 0 0 4px; } .bar > div:last-child { border-radius: 0 4px 4px 0; }
+  .bar > div:only-child { border-radius: 4px; }
+  .timeline { position: relative; height: 22px; display: flex; gap: 2px; border-radius: 4px; overflow: hidden; }
+  .timeline > div { height: 100%; display: flex; align-items: center; justify-content: center; font-size: 11px;
+    color: #fff; white-space: nowrap; overflow: hidden; }
+  .timeline > div.idle { color: var(--text-secondary); }
+  .axis { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-muted); margin-top: 3px;
+    font-variant-numeric: tabular-nums; }
+  .note-box { font-size: 12.5px; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); color: var(--text-secondary); }
+  .banner { padding: 10px 14px; border-radius: 8px; border: 1px solid var(--critical); }
+  .empty { color: var(--text-muted); padding: 20px 0; text-align: center; }
+  .flag { color: var(--critical-text); font-weight: 600; }
+  a { color: var(--ocr); }
+  #tooltip { position: fixed; pointer-events: none; z-index: 20; display: none; max-width: 340px;
+    background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.18); }
+  #tooltip .row { display: flex; justify-content: space-between; gap: 14px; }
+  #tooltip .row span:last-child { font-variant-numeric: tabular-nums; }
+  dialog { border: 1px solid var(--border); border-radius: 10px; background: var(--surface-1); color: var(--text-primary);
+    max-width: 520px; padding: 18px 20px; }
+  dialog::backdrop { background: rgba(0,0,0,0.35); }
+  dialog h2 { font-size: 15px; margin: 0 0 8px; }
+  dialog p { font-size: 13px; color: var(--text-secondary); margin: 6px 0; }
+  dialog .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; flex-wrap: wrap; }
+  #toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 30; display: none;
+    background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px;
+    font-size: 13px; box-shadow: 0 4px 16px rgba(0,0,0,0.18); max-width: 640px; }
+</style>
+</head>
+<body class="viz-root">
+<header>
+  <h1>ViaExam — evaluation report</h1>
+  <span class="pill" id="pill-live"><span class="dot" style="background:var(--idle)"></span>connecting…</span>
+  <span class="pill" id="pill-updated">—</span>
+  <span class="spacer"></span>
+  <label class="pill" title="The report reloads when an evaluation or an OCR document starts or finishes, and every 15 s while one is running.">
+    <input type="checkbox" id="auto" checked style="margin:0"> Live</label>
+  <label class="pill">Show <select id="limit" style="padding:0 4px;border:none">
+    <option>20</option><option selected>50</option><option>100</option><option>300</option></select></label>
+  <button id="refresh">Refresh</button>
+  <button id="download" title="The whole report as JSON">Download JSON</button>
+  <button id="clear" class="danger">Clear data…</button>
+  <button id="theme" title="Light / dark" aria-label="Switch light / dark">◐</button>
+</header>
+
+<main>
+  <div id="auth" class="card banner" style="display:none">
+    <b>This server needs its internal token.</b>
+    <div class="secondary" style="font-size:12.5px;margin-top:4px">The same X-Internal-Token the backend uses. It is kept for this browser tab only.</div>
+    <div style="margin-top:8px; display:flex; gap:8px"><input id="token" type="password" style="flex:1" placeholder="X-Internal-Token">
+      <button id="token-save">Use token</button></div>
+  </div>
+  <div id="error" class="card banner" style="display:none"></div>
+
+  <section class="grid-3" id="system"></section>
+
+  <section class="card">
+    <h2>Totals of the evaluations shown</h2>
+    <p class="sub" id="totals-sub">Finished evaluations only. An OCR used by several evaluations of one sheet is counted once.</p>
+    <div class="tiles" id="tiles"></div>
+  </section>
+
+  <section class="card">
+    <h2>Evaluations</h2>
+    <p class="sub">One row per evaluation: the sheet's OCR and its AI marking. Click a row for its full report.
+      The bar is the processing time (OCR + AI), to the same scale for every row.</p>
+    <div class="legend"><span><i class="swatch" style="background:var(--ocr)"></i>OCR (reading the sheet)</span>
+      <span><i class="swatch" style="background:var(--ai)"></i>AI marking</span></div>
+    <div class="scroll"><table id="rows">
+      <thead><tr>
+        <th>Started</th><th>Sheet / student</th><th>Status</th><th class="num">Pages</th>
+        <th class="num">OCR</th><th class="num">AI marking</th><th class="num">OCR + AI</th><th style="min-width:160px">Time</th>
+        <th class="num">Tokens in</th><th class="num">Tokens out</th><th class="num">Tokens total</th><th class="num">Marks</th>
+      </tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <section id="detail"></section>
+</main>
+
+<dialog id="clear-dialog">
+  <h2>Clear report data</h2>
+  <p>This deletes the report's records of evaluations — their time, tokens and CPU figures on this
+    server, and the OCR server's records of reading those sheets.</p>
+  <p><b>Students' marks and answer sheets are not touched</b>: they are kept by the backend, not here.
+    Evaluations still running are never deleted.</p>
+  <p id="clear-counts" class="muted"></p>
+  <div class="actions">
+    <button id="clear-cancel">Cancel</button>
+    <button id="clear-oldest" class="danger">Delete the oldest 20</button>
+    <button id="clear-all" class="danger">Delete all</button>
+  </div>
+</dialog>
+<div id="tooltip"></div>
+<div id="toast"></div>
+
+<script>
+"use strict";
+const TOKEN_KEY = "pipeline6-dashboard-token";
+const THEME_KEY = "pipeline6-report-theme";
+const $ = (id) => document.getElementById(id);
+let DATA = null, SELECTED = null, LOADED_AT = 0, refreshTimer = null, loading = false;
+
+// ── Formatting: a missing figure is "not recorded", never 0 ──────────────────
+const NR = '<span class="nr">not recorded</span>';
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const known = (v) => v !== null && v !== undefined && !(typeof v === "number" && isNaN(v));
+const int = (v) => known(v) ? Math.round(v).toLocaleString() : "—";
+const num = (v, d = 1) => known(v) ? Number(v).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: 0}) : "—";
+function dur(s) {
+  if (!known(s)) return "—";
+  s = Math.max(0, s);
+  if (s < 9.95) return `${s.toFixed(1)} s`;
+  if (s < 59.5) return `${Math.round(s)} s`;
+  const t = Math.round(s);   // round once, then split: 59.6 s is "1 m 00 s", never "0 m 60 s"
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
+  if (h) return `${h} h ${String(m).padStart(2, "0")} m ${String(sec).padStart(2, "0")} s`;
+  return `${m} m ${String(sec).padStart(2, "0")} s`;
+}
+const mb = (v) => known(v) ? (v >= 1024 ? `${(v / 1024).toFixed(1)} GB` : `${Math.round(v)} MB`) : "—";
+const pct = (v, d = 0) => known(v) ? `${Number(v).toFixed(d)}%` : "—";
+function clock(t, withDate) {
+  if (!known(t) || !t) return "—";
+  const d = new Date(t * 1000);
+  const time = d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
+  return withDate ? `${d.toLocaleDateString([], {day: "2-digit", month: "short"})} ${time}` : time;
+}
+const or = (v, f) => known(v) ? f(v) : NR;
+function statusHtml(s) {
+  const map = {ok: ["✓", "Done", "var(--success-text)"], running: ["●", "Running", "var(--ocr)"],
+               failed: ["✕", "Failed", "var(--critical-text)"], interrupted: ["⚠", "Interrupted", "var(--warning-text)"]};
+  const [icon, label, color] = map[s] || ["?", s || "unknown", "var(--text-muted)"];
+  return `<span class="status" style="color:${color}"><span aria-hidden="true">${icon}</span>${esc(label)}</span>`;
+}
+// Seconds of a part, counting on while it runs (the server's figure + the time since it was read).
+function liveSeconds(part) {
+  if (!part || !known(part.seconds)) return null;
+  return part.status === "running" ? part.seconds + (Date.now() / 1000 - LOADED_AT) : part.seconds;
+}
+
+// ── Talking to the server ────────────────────────────────────────────────────
+function headers(extra) {
+  const token = sessionStorage.getItem(TOKEN_KEY);
+  return Object.assign(token ? {"X-Internal-Token": token} : {}, extra || {});
+}
+async function api(path, options) {
+  const res = await fetch(path, Object.assign({cache: "no-store"}, options || {}, {headers: headers((options || {}).headers)}));
+  if (res.status === 401) { $("auth").style.display = ""; throw new Error("needs the token"); }
+  if (!res.ok) throw new Error(`${path}: HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
+  return res.json();
+}
+async function load() {
+  if (loading) return;
+  loading = true;
+  try {
+    DATA = await api(`/report/data?limit=${$("limit").value}`);
+    LOADED_AT = Date.now() / 1000;
+    $("auth").style.display = "none"; $("error").style.display = "none";
+    render();
+  } catch (e) {
+    if (String(e.message) !== "needs the token") { $("error").style.display = ""; $("error").textContent = `Could not load the report: ${e.message}`; }
+  } finally {
+    loading = false;
+    scheduleRefresh();
+  }
+}
+function scheduleRefresh() {
+  clearTimeout(refreshTimer);
+  const running = DATA && DATA.rows.some((r) => r.status === "running");
+  if ($("auto").checked && running) refreshTimer = setTimeout(load, 15000);
+}
+
+// Server-sent events: one long request; reload only when a run starts or finishes.
+let streamCtrl = null;
+function setLive(text, color) { $("pill-live").innerHTML = `<span class="dot" style="background:${color}"></span>${esc(text)}`; }
+async function listen() {
+  if (streamCtrl) streamCtrl.abort();
+  if (!$("auto").checked) { setLive("live off", "var(--idle)"); return; }
+  const ctrl = new AbortController(); streamCtrl = ctrl;
+  let delay = 3000, last = null;
+  while (!ctrl.signal.aborted) {
+    try {
+      const res = await fetch("/telemetry/stream", {headers: headers(), signal: ctrl.signal, cache: "no-store"});
+      if (res.status === 401) { $("auth").style.display = ""; setLive("needs the token", "var(--critical)"); return; }
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      setLive("live", "var(--good)"); delay = 3000;
+      const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = "";
+      for (;;) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, {stream: true});
+        let i;
+        while ((i = buf.indexOf("\n\n")) >= 0) {
+          const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+          const line = chunk.split("\n").find((l) => l.startsWith("data:"));
+          if (!line) continue;
+          const v = line.slice(5).trim();
+          if (last !== null && v !== last) load();
+          last = v;
+        }
+      }
+    } catch (e) { if (ctrl.signal.aborted) return; }
+    setLive("reconnecting…", "var(--warning)");
+    await new Promise((r) => setTimeout(r, delay)); delay = Math.min(delay * 2, 60000);
+  }
+}
+
+// ── Rendering ────────────────────────────────────────────────────────────────
+function render() {
+  $("pill-updated").textContent = `updated ${clock(DATA.generated_at)}`;
+  if (SELECTED === null && location.hash.length > 1) {
+    const key = decodeURIComponent(location.hash.slice(1));
+    if (DATA.rows.some((r) => r.key === key)) SELECTED = key;
+  }
+  renderSystem(); renderTiles(); renderRows(); renderDetail();
+}
+
+function kv(rows) {
+  return `<div class="kv">${rows.filter(Boolean).map(([k, v]) => `<div>${esc(k)}</div><div>${v}</div>`).join("")}</div>`;
+}
+// Where a server saves files, and for how many days: the setting in its .env.local decides (0 keeps all).
+function savedFiles(folder, days, setting, offNote) {
+  if (!folder) return `<span class="muted">not saved (${esc(offNote)})</span>`;
+  const kept = !known(days) ? NR : days === 0 ? `kept for good (${esc(setting)}=0)` : `kept ${int(days)} days (${esc(setting)})`;
+  return `${esc(folder)} · ${kept}`;
+}
+function logFiles(l, setting) {
+  if (!l) return NR;
+  return savedFiles(l.saving ? l.folder : null, l.keep_days, (l.settings || {}).keep_days || setting, l.off_reason || "off");
+}
+
+function renderSystem() {
+  const m = DATA.machine, e = DATA.evaluator, o = DATA.ocr, os_ = o.server || {}, om = os_.memory || {};
+  const gpu = m.gpu ? `${esc(m.gpu.name)} · ${mb(m.gpu.memory_mb)}${m.gpu.count > 1 ? ` · ${m.gpu.count} GPUs` : ""}` : "none (no CUDA GPU found)";
+  const machine = kv([
+    ["Name", esc(m.hostname)], ["System", esc(`${m.os} · ${m.architecture}`)],
+    ["Processor", m.cpu ? esc(m.cpu) : NR],
+    ["Cores", `${or(m.physical_cores, int)} physical · ${or(m.logical_cpus, int)} logical`],
+    ["Memory", known(m.ram_total_mb) ? `${mb(m.ram_total_mb)} · ${mb(m.ram_available_mb)} free now (${pct(m.ram_used_percent)} used)` : NR],
+    ["GPU", gpu], ["Python · torch", `${esc(m.python)} · ${m.torch ? esc(m.torch) : NR}`],
+    ["torch threads", or(m.torch_threads, int)],
+  ]);
+  const ev = kv([
+    ["Model", `${esc(e.model)}${e.loaded ? "" : " <span class='flag'>(not loaded)</span>"}`],
+    ["Runs on", `<b>${esc((e.device || "").toUpperCase())}</b> · setting ${esc(e.device_setting)}`],
+    ["Number format", e.dtype ? esc(e.dtype) + (e.quantized_4bit ? " · 4-bit weights" : "") : NR],
+    ["Attention", e.attention ? esc(e.attention) : NR],
+    ["Parameters · weights", `${known(e.parameters) ? (e.parameters / 1e9).toFixed(2) + " B" : "—"} · ${known(e.weights_bytes) ? mb(e.weights_bytes / 1048576) : "—"}`],
+    ["Context window", known(e.context_window) ? `${int(e.context_window)} tokens` : NR],
+    ["Decoding", e.decoding ? esc(e.decoding) : NR],
+    ["Questions marked at once", int(e.question_concurrency)],
+    ["Evaluations at once · may wait", `${int(e.evaluations_at_once)} · ${int(e.evaluations_waiting_max)}`],
+    ["Page image size (max side)", `${int(e.page_image_max_dim)} px · up to ${int(e.max_pages)} pages`],
+    ["Now", `${int(e.evaluations.running)} running · ${int(e.evaluations.waiting)} waiting · ${int(e.evaluations.served)} done since start`],
+    ["Up for · memory", `${dur(e.uptime_s)} · ${mb(e.rss_mb)}`],
+    ["Report records", savedFiles(e.telemetry_saved_to, e.telemetry_keep_days, "TELEMETRY_KEEP_DAYS", "TELEMETRY_SAVE=false")],
+    ["Log files", logFiles(e.log_files, "LOG_KEEP_DAYS")],
+  ]);
+  let ocr;
+  if (!o.available) {
+    ocr = `<div class="note-box"><span class="flag">The OCR server could not be read</span> (${esc(o.url)}): ${esc(o.error)}.<br>
+      OCR figures are missing from this report until it answers.</div>`;
+  } else {
+    ocr = kv([
+      ["Model", esc(os_.model || "") + (os_.model_loaded === false ? " <span class='flag'>(not loaded)</span>" : "")],
+      ["Runs on", `<b>${esc((os_.device || "").toUpperCase())}</b> · setting ${esc(os_.device_setting || "")}`],
+      ["Machine", o.same_machine === true ? "this machine (same processor and memory as above)" : o.same_machine === false ? `another machine (${esc(o.url)}): its hardware is not reported` : NR],
+      ["Page image size (max side)", or(os_.max_side_px, (v) => `${int(v)} px`)],
+      ["Reply limit per page", or(os_.max_tokens_per_page, (v) => `${int(v)} tokens (re-read: ${int(os_.retry_max_tokens)})`)],
+      ["PDF resolution", or(os_.pdf_dpi, (v) => `${int(v)} dpi`)],
+      ["Pages at once · max pages", `${or(os_.batch_size, int)} · ${or(os_.max_pages, int)}`],
+      ["Now", os_.documents ? `${int(os_.documents.running)} reading · ${int(os_.documents.waiting)} waiting · ${int(os_.documents.served)} done since start` : NR],
+      ["Memory (OCR process)", mb(om.rss_mb)], ["Version", esc(os_.version || "")],
+      "records_saved_to" in os_ ? ["Report records", savedFiles(os_.records_saved_to, os_.records_keep_days, "OCR_TELEMETRY_KEEP_DAYS", "OCR_TELEMETRY_SAVE=false")] : null,
+      "log_files" in os_ ? ["Log files", logFiles(os_.log_files, "OCR_LOG_KEEP_DAYS")] : null,
+      o.hidden_records ? ["Hidden records", `${int(o.hidden_records)} deleted here but kept by the OCR server (older version)`] : null,
+    ]);
+  }
+  $("system").innerHTML = `
+    <div class="card"><h2>Machine</h2><p class="sub">The computer the evaluator runs on, read now.</p>${machine}</div>
+    <div class="card"><h2><i class="swatch" style="background:var(--ai);vertical-align:-1px"></i> AI evaluator — settings now</h2>
+      <p class="sub">Read from the running server.</p>${ev}</div>
+    <div class="card"><h2><i class="swatch" style="background:var(--ocr);vertical-align:-1px"></i> OCR server — settings now</h2>
+      <p class="sub">${esc(o.url || "")}</p>${ocr}</div>`;
+}
+
+function tile(label, value, note, swatch) {
+  return `<div class="tile"><div class="label">${swatch ? `<i class="swatch" style="background:${swatch}"></i>` : ""}${esc(label)}</div>
+    <div class="value">${value}</div>${note ? `<div class="note">${note}</div>` : ""}</div>`;
+}
+function missingNote(t, key) { const n = t[`${key}_missing`]; return n ? ` · <span class="flag">${n} not recorded</span>` : ""; }
+function renderTiles() {
+  const t = DATA.totals;
+  $("totals-sub").textContent = `${DATA.rows.length} of ${DATA.rows_total} rows shown. Finished evaluations only; an OCR used by several evaluations of one sheet is counted once.`;
+  if (!t.evaluations && !t.ocr_documents) { $("tiles").innerHTML = `<div class="empty">No finished evaluations yet.</div>`; return; }
+  const tokensAll = (known(t.ocr_total_tokens) ? t.ocr_total_tokens : 0) + (known(t.ai_total_tokens) ? t.ai_total_tokens : 0);
+  $("tiles").innerHTML = [
+    tile("Evaluations", int(t.evaluations), `${int(t.with_both)} with their OCR · ${int(t.ocr_documents)} OCR records`),
+    tile("Average time per sheet (OCR + AI)", dur(t.avg_processing_s), known(t.avg_processing_s) ? `OCR ${dur(t.avg_ocr_s)} · AI ${dur(t.avg_ai_s)} · ${dur(t.avg_processing_s_per_page)} per page` : "needs evaluations with their OCR"),
+    tile("OCR time, all", dur(t.ocr_seconds), `${int(t.ocr_pages)} pages read${missingNote(t, "ocr_seconds")}`, "var(--ocr)"),
+    tile("AI marking time, all", dur(t.ai_seconds), `${int(t.evaluations)} evaluations${missingNote(t, "ai_seconds")}`, "var(--ai)"),
+    tile("OCR tokens", int(t.ocr_total_tokens), `in ${int(t.ocr_input_tokens)} · out ${int(t.ocr_output_tokens)}${missingNote(t, "ocr_total_tokens")}`, "var(--ocr)"),
+    tile("AI tokens", int(t.ai_total_tokens), `in ${int(t.ai_input_tokens)} · out ${int(t.ai_output_tokens)}${missingNote(t, "ai_total_tokens")}`, "var(--ai)"),
+    tile("Tokens, OCR + AI", int(tokensAll), `in ${int((t.ocr_input_tokens || 0) + (t.ai_input_tokens || 0))} · out ${int((t.ocr_output_tokens || 0) + (t.ai_output_tokens || 0))}${(t.ocr_total_tokens_missing || t.ai_total_tokens_missing) ? ' · <span class="flag">some not recorded</span>' : ""}`),
+  ].join("");
+}
+
+function rowLabel(r) {
+  const who = r.student_id ? ` · ${esc(r.student_id)}` : "";
+  if (r.kind === "ocr_only") return r.sheet ? `${esc(r.sheet)} <span class="muted">· OCR only</span>` : `<span class="muted">${esc((r.ocr || {}).filename || "OCR")} · no sheet id</span>`;
+  if (r.kind === "preprocess") return `<span class="muted">Exam set-up${r.exam_id ? " · " + esc(r.exam_id) : ""}</span>`;
+  return `${esc(r.sheet || r.thread_id || "—")}${who}`;
+}
+function renderRows() {
+  const body = $("rows").querySelector("tbody");
+  if (!DATA.rows.length) { body.innerHTML = `<tr><td colspan="12" class="empty">No evaluations recorded.</td></tr>`; return; }
+  const maxProc = Math.max(1, ...DATA.rows.map((r) => (liveSeconds(r.ocr) || 0) + (liveSeconds(r.ai) || 0)));
+  body.innerHTML = DATA.rows.map((r) => {
+    const o = liveSeconds(r.ocr), a = liveSeconds(r.ai), res = (r.ai || {}).result || {};
+    const pages = r.ocr ? (known(r.ocr.pages) ? r.ocr.pages : r.ocr.pages_read) : (r.ai || {}).pages;
+    const bar = `<div class="bar" data-tip="${r.key}" style="width:${Math.max(1, 100 * ((o || 0) + (a || 0)) / maxProc)}%">
+      ${o ? `<div style="background:var(--ocr);flex:${o}"></div>` : ""}${a ? `<div style="background:var(--ai);flex:${a}"></div>` : ""}</div>`;
+    const b = r.both;
+    const marks = known(res.score) ? `${num(res.score, 1)} / ${num(res.max, 1)}` : "—";
+    // While a part runs, pages and tokens count only what has finished (a page, a model call).
+    const sofar = r.status === "running" ? ' <span class="muted" title="Counted when a page or a model call finishes">so far</span>' : "";
+    return `<tr class="clickable${r.key === SELECTED ? " selected" : ""}" data-key="${esc(r.key)}">
+      <td class="num">${clock(r.sort_at, true)}</td><td>${rowLabel(r)}</td><td>${statusHtml(r.status)}</td>
+      <td class="num">${known(pages) ? int(pages) + sofar : "—"}</td>
+      <td class="num">${r.ocr ? dur(o) : "—"}</td><td class="num">${r.ai ? dur(a) : "—"}</td>
+      <td class="num">${r.ocr && r.ai ? dur((o || 0) + (a || 0)) : "—"}</td><td>${bar}</td>
+      <td class="num">${known(b.input_tokens) ? int(b.input_tokens) + sofar : "—"}</td>
+      <td class="num">${known(b.output_tokens) ? int(b.output_tokens) + sofar : "—"}</td>
+      <td class="num">${known(b.total_tokens) ? int(b.total_tokens) + sofar : "—"}</td><td class="num">${marks}</td></tr>`;
+  }).join("");
+  body.querySelectorAll("tr.clickable").forEach((tr) => tr.addEventListener("click", () => {
+    SELECTED = SELECTED === tr.dataset.key ? null : tr.dataset.key; renderRows(); renderDetail();
+    // The address names the open evaluation (/report#ai:<run id>): a link to its report.
+    history.replaceState(null, "", SELECTED ? `#${encodeURIComponent(SELECTED)}` : location.pathname);
+    if (SELECTED) $("detail").scrollIntoView({behavior: "smooth", block: "start"});
+  }));
+  body.querySelectorAll(".bar").forEach((el) => {
+    el.addEventListener("mousemove", (ev) => showTip(ev, el.dataset.tip));
+    el.addEventListener("mouseleave", hideTip);
+  });
+}
+
+function showTip(ev, key) {
+  const r = DATA.rows.find((x) => x.key === key); if (!r) return;
+  const o = liveSeconds(r.ocr), a = liveSeconds(r.ai);
+  const rows = [];
+  if (r.ocr) rows.push(["<i class='swatch' style='background:var(--ocr)'></i> OCR", dur(o)]);
+  if (r.ai) rows.push(["<i class='swatch' style='background:var(--ai)'></i> AI marking", dur(a)]);
+  if (r.ocr && r.ai) rows.push(["OCR + AI", dur((o || 0) + (a || 0))]);
+  const t = $("tooltip");
+  t.innerHTML = `<b>${rowLabel(r)}</b>` + rows.map(([k, v]) => `<div class="row"><span>${k}</span><span>${v}</span></div>`).join("");
+  t.style.display = "block";
+  t.style.left = Math.min(ev.clientX + 14, window.innerWidth - t.offsetWidth - 8) + "px";
+  t.style.top = (ev.clientY + 14) + "px";
+}
+function hideTip() { $("tooltip").style.display = "none"; }
+
+function timeline(r) {
+  const o = r.ocr, a = r.ai, b = r.both;
+  if (!(o && a && b.one_attempt)) {
+    const parts = [];
+    if (o) parts.push(`<div style="background:var(--ocr);flex:${Math.max(liveSeconds(o) || 0, 0.001)}">OCR ${dur(liveSeconds(o))}</div>`);
+    if (a) parts.push(`<div style="background:var(--ai);flex:${Math.max(liveSeconds(a) || 0, 0.001)}">AI ${dur(liveSeconds(a))}</div>`);
+    const why = o && a ? "The OCR and the marking were not one attempt (or that is not known), so the time between them is not shown as part of this evaluation." : "";
+    return `<div class="timeline">${parts.join("")}</div>${why ? `<p class="sub" style="margin-top:6px">${why}</p>` : ""}`;
+  }
+  const end = a.ended_at || (a.started_at + (liveSeconds(a) || 0));
+  const span = Math.max(end - o.started_at, 1);
+  const ocrS = liveSeconds(o) || 0, gap = b.gap_s || 0, aiS = liveSeconds(a) || 0;
+  return `<div class="timeline">
+      <div style="background:var(--ocr);flex:${ocrS}" title="OCR ${dur(ocrS)}">OCR ${dur(ocrS)}</div>
+      ${gap >= span * 0.01 ? `<div class="idle" style="background:var(--surface-2);flex:${gap}" title="Waiting ${dur(gap)}">waiting ${dur(gap)}</div>` : ""}
+      <div style="background:var(--ai);flex:${aiS}" title="AI marking ${dur(aiS)}">AI ${dur(aiS)}</div></div>
+    <div class="axis"><span>${clock(o.started_at, true)} OCR starts</span><span>${a.ended_at ? clock(a.ended_at) + " marks ready" : "marking…"}</span></div>`;
+}
+
+// "snapshot": read from the record's end-of-run memory snapshot (GPU memory there = it used the GPU).
+function deviceNote(part) {
+  return part.device_source === "snapshot"
+    ? ` <span class="muted" title="Not stored with this record; read from its memory snapshot: a run that used the GPU has GPU memory there.">(from its memory record)</span>` : "";
+}
+
+function aiBlock(a) {
+  if (!a) return `<div class="note-box">No AI marking recorded for this sheet yet.</div>`;
+  const res = a.result || {}, rsc = a.resources || {};
+  const statuses = res.statuses ? Object.entries(res.statuses).map(([k, v]) => `${esc(k)} ${int(v)}`).join(" · ") : "";
+  const overlap = (rsc.overlapped_runs || []).length;
+  return kv([
+    ["Started · ended", `${clock(a.started_at, true)} · ${a.ended_at ? clock(a.ended_at) : "running"}`],
+    ["Time", `<b>${dur(liveSeconds(a))}</b>`],
+    ["Model working", `${dur(a.model_busy_s)} (${pct(a.model_busy_pct, 1)} of the time)`],
+    ["Model calls", `${int(a.calls)}${a.failed_calls ? ` · <span class="flag">${int(a.failed_calls)} failed</span>` : ""}${a.hit_limit ? ` · <span class="flag">${int(a.hit_limit)} reached their reply limit</span>` : ""}${a.retries ? ` · ${int(a.retries)} repeated` : ""}`],
+    ["Tokens in", `<b>${int(a.input_tokens)}</b> = text ${int(a.text_tokens)} (template ${int(a.system_tokens)} + prompt ${int(a.user_tokens)}) + image ${int(a.image_tokens)}${a.images ? ` (${int(a.images)} images)` : ""}`],
+    ["Tokens out", `<b>${int(a.output_tokens)}</b>`], ["Tokens total", `<b>${int(a.total_tokens)}</b>`],
+    ["Reading the prompt", or(a.prefill_tps, (v) => `${num(v, 1)} tokens/s`)],
+    ["Writing the reply", or(a.decode_tps, (v) => `${num(v, 2)} tokens/s`)],
+    ["First token after", or(a.ttft_avg_s, (v) => `${dur(v)} on average · p95 ${dur(a.ttft_p95_s)}`)],
+    ["Largest prompt", known(a.largest_prompt) ? `${int(a.largest_prompt)} tokens${known(a.context_window) ? ` of ${int(a.context_window)}` : ""} · largest reply ${int(a.largest_reply)} (limit ${int(a.max_new_tokens)})` : NR],
+    ["Ran on", a.device ? `<b>${esc(a.device.toUpperCase())}</b>${a.dtype ? " · " + esc(a.dtype) : ""}${deviceNote(a)}` : NR],
+    ["CPU used", known(rsc.cpu_s) ? `${num(rsc.cpu_s, 0)} CPU-seconds · ${num(rsc.cores_avg, 1)} cores busy on average${known(rsc.logical_cpus) ? ` of ${int(rsc.logical_cpus)}` : ""}${overlap ? ` · <span class="flag">shared with ${overlap} other run${overlap > 1 ? "s" : ""} at the same time</span>` : ""}` : NR],
+    ["GPU memory peak", or(a.vram_peak_mb, mb)],
+    ["Server memory at the end", or(a.rss_end_mb, mb)],
+    ["Questions", known(res.questions) ? `${int(res.questions)}${statuses ? " · " + statuses : ""}` : NR],
+    ["Marks", known(res.score) ? `<b>${num(res.score, 1)} / ${num(res.max, 1)}</b> (${pct(res.percentage, 1)}${res.grade ? " · grade " + esc(res.grade) : ""})` : NR],
+    a.error ? ["Error", `<span class="flag">${esc(a.error)}</span>`] : null,
+    a.trace_url ? ["LangSmith", `<a href="${esc(a.trace_url)}" target="_blank" rel="noopener">trace of this evaluation</a>`] : null,
+  ]);
+}
+
+function ocrBlock(o) {
+  if (!o) return `<div class="note-box">No OCR record for this evaluation.</div>`;
+  const flags = [];
+  if (o.blank_pages.length) flags.push(`blank: ${o.blank_pages.join(", ")}`);
+  if (o.retried_pages.length) flags.push(`re-read: ${o.retried_pages.join(", ")}`);
+  if (o.cut_off_pages.length) flags.push(`<span class="flag">cut off: ${o.cut_off_pages.join(", ")}</span>`);
+  const pages = o.status === "running" ? `${int(o.pages_read)} read so far` : int(o.pages);
+  return kv([
+    ["File", `${esc(o.filename || "")}${known(o.bytes) ? ` · ${mb(o.bytes / 1048576)}` : ""}`],
+    ["Started · ended", `${clock(o.started_at, true)} · ${o.ended_at ? clock(o.ended_at) : "reading"}`],
+    ["Time", `<b>${dur(liveSeconds(o))}</b>${known(o.seconds_per_page) ? ` · ${dur(o.seconds_per_page)} per page` : ""}`],
+    ["Pages", `${pages}${flags.length ? " · " + flags.join(" · ") : ""}`],
+    ["Steps", `PDF to images ${dur(o.render_s)} · straighten & resize ${dur(o.condition_s)} · model ${dur(o.model_s)}`],
+    ["Tokens in", known(o.input_tokens) ? `<b>${int(o.input_tokens)}</b> = image ${int(o.image_tokens)} + instruction ${int(o.instruction_tokens)} + template ${int(o.template_tokens)}` : NR],
+    ["Tokens out", `<b>${int(o.output_tokens)}</b>`], ["Tokens total", known(o.total_tokens) ? `<b>${int(o.total_tokens)}</b>` : NR],
+    ["Writing the text", or(o.tokens_per_s, (v) => `${num(v, 1)} tokens/s`)],
+    ["Reading the page image", or(o.prefill_tps, (v) => `${num(v, 1)} tokens/s`)],
+    ["First token after", or(o.ttft_avg_s, (v) => `${dur(v)} on average per page`)],
+    ["Reply limit per page", or(o.max_tokens_per_page, (v) => `${int(v)} tokens`)],
+    ["Page image sizes", o.page_sizes.length ? esc([...new Set(o.page_sizes)].join(", ")) : NR],
+    ["Text read", known(o.characters) ? `${int(o.characters)} characters${known(o.average_confidence) ? ` · confidence ${pct(100 * o.average_confidence)}` : ""}` : (o.status === "running" ? "reading" : NR)],
+    ["Ran on", o.device ? `<b>${esc(o.device.toUpperCase())}</b>${deviceNote(o)}` : (o.status === "running" ? "reading" : NR)],
+    ["GPU memory peak", or(o.vram_peak_mb, mb)],
+    ["OCR server memory at the end", or(o.rss_end_mb, mb)],
+    o.error ? ["Error", `<span class="flag">${esc(o.error)}</span>`] : null,
+    o.trace_url ? ["LangSmith", `<a href="${esc(o.trace_url)}" target="_blank" rel="noopener">trace of this OCR</a>`] : null,
+  ]);
+}
+
+function bothBlock(r) {
+  const o = r.ocr, a = r.ai, b = r.both;
+  const os = liveSeconds(o), as = liveSeconds(a);
+  const shared = r.ocr_shared_with ? `<div class="note-box" style="margin-top:8px">This OCR was also used by an earlier evaluation of the same sheet: its time and tokens are counted once in the totals.</div>` : "";
+  if (!(o && a)) return `<div class="note-box">${esc(r.pairing.text)}</div>${shared}`;
+  const proc = (os || 0) + (as || 0);
+  return kv([
+    ["OCR + AI marking", `<b>${dur(proc)}</b> = OCR ${dur(os)} + AI ${dur(as)}`],
+    ["Share of the time", `OCR ${pct(100 * (os || 0) / Math.max(proc, 1e-9))} · AI ${pct(100 * (as || 0) / Math.max(proc, 1e-9))}`],
+    ["Per page", known(b.pages) && b.pages ? `${dur(proc / b.pages)} (${int(b.pages)} pages)` : NR],
+    ["Between OCR and marking", known(b.gap_s) ? dur(b.gap_s) + (b.one_attempt ? " (waiting in the queue)" : "") : NR],
+    ["From OCR start to marks", b.one_attempt ? `<b>${dur(a.ended_at ? b.elapsed_s : (Date.now() / 1000 - o.started_at))}</b>` : `<span class="nr">not shown: not one attempt (or not known)</span>`],
+    ["Tokens in", known(b.input_tokens) ? `<b>${int(b.input_tokens)}</b> = OCR ${int(o.input_tokens)} + AI ${int(a.input_tokens)}` : `${NR} (OCR input tokens missing)`],
+    ["Tokens out", known(b.output_tokens) ? `<b>${int(b.output_tokens)}</b> = OCR ${int(o.output_tokens)} + AI ${int(a.output_tokens)}` : NR],
+    ["Tokens total", known(b.total_tokens) ? `<b>${int(b.total_tokens)}</b>` : NR],
+    ["Ran on", `OCR ${o.device ? `<b>${esc(o.device.toUpperCase())}</b>` : NR} · AI ${a.device ? `<b>${esc(a.device.toUpperCase())}</b>` : NR}`],
+  ]) + `<div class="note-box" style="margin-top:8px"><b>How the OCR was found:</b> ${esc(r.pairing.text)}</div>${shared}`;
+}
+
+function purposeTable(a) {
+  if (!a || !a.by_purpose.length) return "";
+  return `<h3>AI model calls by purpose</h3><div class="scroll-sm"><table><thead><tr><th>Purpose</th><th class="num">Calls</th>
+    <th class="num">Tokens in</th><th class="num">of which image</th><th class="num">Tokens out</th><th class="num">Model time</th></tr></thead><tbody>
+    ${a.by_purpose.map((g) => `<tr><td>${esc(g.label)}</td><td class="num">${int(g.calls)}</td><td class="num">${int(g.input_tokens)}</td>
+      <td class="num">${int(g.image_tokens)}</td><td class="num">${int(g.output_tokens)}</td><td class="num">${dur(g.gen_s)}</td></tr>`).join("")}
+    </tbody></table></div>`;
+}
+function agentTable(a) {
+  if (!a || !a.agents.length) return "";
+  return `<h3>AI steps (agents)</h3><div class="scroll-sm"><table><thead><tr><th>Step</th><th class="num">Time</th></tr></thead><tbody>
+    ${a.agents.map((g) => `<tr><td>${esc(g.name)}</td><td class="num">${dur(g.seconds)}</td></tr>`).join("")}</tbody></table></div>`;
+}
+function pageTable(o) {
+  if (!o || !o.per_page.length) return "";
+  return `<h3>OCR page by page</h3><div class="scroll-sm"><table><thead><tr><th class="num">Page</th><th class="num">Tokens in</th>
+    <th class="num">of which image</th><th class="num">Tokens out</th><th class="num">Model time</th><th class="num">First token</th>
+    <th class="num">Speed</th><th class="num">Confidence</th><th></th></tr></thead><tbody>
+    ${o.per_page.map((p) => `<tr><td class="num">${int(p.page)}</td><td class="num">${int(p.input_tokens)}</td><td class="num">${int(p.image_tokens)}</td>
+      <td class="num">${int(p.output_tokens)}${known(p.max_tokens) ? ` <span class="muted">/ ${int(p.max_tokens)}</span>` : ""}</td>
+      <td class="num">${dur(p.batch_gen_s)}${p.batch_pages > 1 ? ` <span class="muted">(${p.batch_pages} pages together)</span>` : ""}</td>
+      <td class="num">${dur(p.ttft_s)}</td><td class="num">${known(p.tokens_per_s) ? num(p.tokens_per_s, 1) + " tok/s" : "—"}</td>
+      <td class="num">${known(p.confidence) ? pct(100 * p.confidence) : "—"}</td>
+      <td>${p.reason && p.reason !== "read" ? esc(p.reason) : ""}${p.cut_off ? ' <span class="flag">cut off</span>' : ""}</td></tr>`).join("")}
+    </tbody></table></div>`;
+}
+
+function renderDetail() {
+  const r = DATA && SELECTED ? DATA.rows.find((x) => x.key === SELECTED) : null;
+  if (!r) { $("detail").innerHTML = DATA && DATA.rows.length ? `<div class="card"><p class="sub" style="margin:0">Click an evaluation above for its full report.</p></div>` : ""; return; }
+  const title = r.kind === "ocr_only" ? "OCR record" : r.kind === "preprocess" ? "Exam set-up" : "Evaluation";
+  $("detail").innerHTML = `<div class="card">
+    <div style="display:flex;gap:10px;align-items:baseline;flex-wrap:wrap">
+      <h2 style="font-size:15px">${title}: ${rowLabel(r)}</h2>${statusHtml(r.status)}
+      ${r.exam_id ? `<span class="pill">exam ${esc(r.exam_id)}</span>` : ""}
+      ${r.ai && r.ai.backend_run_id ? `<span class="pill" title="The backend's id of this attempt">run ${esc(r.ai.backend_run_id)}</span>` : ""}
+      <span class="spacer"></span><button id="detail-json">Download this as JSON</button></div>
+    <div class="legend" style="margin-top:10px"><span><i class="swatch" style="background:var(--ocr)"></i>OCR</span>
+      <span><i class="swatch" style="background:var(--surface-2);border:1px solid var(--border)"></i>Waiting</span>
+      <span><i class="swatch" style="background:var(--ai)"></i>AI marking</span></div>
+    ${timeline(r)}
+    <div class="grid-3" style="margin-top:14px">
+      <div><h3 style="margin-top:0"><i class="swatch" style="background:var(--ocr);vertical-align:-1px"></i> OCR — reading the sheet</h3>${ocrBlock(r.ocr)}</div>
+      <div><h3 style="margin-top:0"><i class="swatch" style="background:var(--ai);vertical-align:-1px"></i> AI marking</h3>${aiBlock(r.ai)}</div>
+      <div><h3 style="margin-top:0">OCR + AI together</h3>${bothBlock(r)}</div>
+    </div>
+    <div class="grid-2" style="margin-top:6px">
+      <div>${pageTable(r.ocr)}</div><div>${purposeTable(r.ai)}${agentTable(r.ai)}</div>
+    </div></div>`;
+  $("detail-json").addEventListener("click", () => download(r, `report-${(r.sheet || r.key).replace(/[^\w.-]/g, "_")}.json`));
+}
+
+function download(obj, name) {
+  const blob = new Blob([JSON.stringify(obj, null, 1)], {type: "application/json"});
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function toast(html, ms) {
+  const t = $("toast"); t.innerHTML = html; t.style.display = "block";
+  clearTimeout(toast._t); toast._t = setTimeout(() => { t.style.display = "none"; }, ms || 7000);
+}
+
+// ── Clearing data ────────────────────────────────────────────────────────────
+function openClear() {
+  if (!DATA) return;
+  const finished = DATA.rows_total - DATA.rows.filter((r) => r.status === "running").length;
+  $("clear-counts").textContent = `${DATA.rows_total} rows are recorded now${finished !== DATA.rows_total ? ` (${DATA.rows_total - finished} running, kept)` : ""}.`;
+  $("clear-dialog").showModal();
+}
+async function clearData(scope) {
+  const what = scope === "all" ? "ALL evaluation and OCR records" : "the oldest 20 evaluations and their OCR records";
+  if (!confirm(`Delete ${what}? This cannot be undone. Students' marks are not affected.`)) return;
+  $("clear-dialog").close();
+  try {
+    const r = await api("/report/clear", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({scope})});
+    let msg = `Deleted ${int(r.ai_deleted)} AI evaluation record${r.ai_deleted === 1 ? "" : "s"} and ${int(r.ocr_deleted)} OCR record${r.ocr_deleted === 1 ? "" : "s"}.`;
+    if (r.ocr_note) msg += `<br><span class="flag">${esc(r.ocr_note)}</span>`;
+    toast(msg, r.ocr_note ? 15000 : 7000);
+    SELECTED = null;
+    await load();
+  } catch (e) { toast(`<span class="flag">Could not delete: ${esc(e.message)}</span>`, 12000); }
+}
+
+// ── Wiring ───────────────────────────────────────────────────────────────────
+$("refresh").addEventListener("click", load);
+$("limit").addEventListener("change", load);
+$("auto").addEventListener("change", () => { listen(); scheduleRefresh(); });
+$("download").addEventListener("click", () => DATA && download(DATA, `evaluation-report-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.json`));
+$("clear").addEventListener("click", openClear);
+$("clear-cancel").addEventListener("click", () => $("clear-dialog").close());
+$("clear-oldest").addEventListener("click", () => clearData("oldest20"));
+$("clear-all").addEventListener("click", () => clearData("all"));
+$("token-save").addEventListener("click", () => {
+  const v = $("token").value.trim(); if (!v) return;
+  sessionStorage.setItem(TOKEN_KEY, v); $("auth").style.display = "none"; load(); listen();
+});
+$("theme").addEventListener("click", () => {
+  const root = document.documentElement;
+  const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+  root.dataset.theme = dark ? "light" : "dark"; localStorage.setItem(THEME_KEY, root.dataset.theme);
+});
+if (localStorage.getItem(THEME_KEY)) document.documentElement.dataset.theme = localStorage.getItem(THEME_KEY);
+// Running rows count on every second without asking the server; an open running report every 5 s.
+let ticks = 0;
+setInterval(() => {
+  if (!DATA || !DATA.rows.some((r) => r.status === "running")) return;
+  renderRows();
+  ticks += 1;
+  if (ticks % 5 === 0 && SELECTED && DATA.rows.find((x) => x.key === SELECTED && x.status === "running")) {
+    const y = window.scrollY; renderDetail(); window.scrollTo(0, y);
+  }
+}, 1000);
+load(); listen();
+</script>
+</body>
+</html>

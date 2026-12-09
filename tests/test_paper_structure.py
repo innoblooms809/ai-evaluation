@@ -197,17 +197,30 @@ def test_numbered_points_inside_an_answer_are_not_questions():
     assert texts["Q.3"] == "Osmosis is the movement of water."
 
 
+OUT_OF_ORDER_PAPER = {"questions": [
+    {"number": 1, "text": "What is photosynthesis?", "marks": 2, "answer": {"text": "Plants make food using sunlight, water and carbon dioxide."}},
+    {"number": 2, "text": "What is respiration?", "marks": 2, "answer": {"text": "Breaking down glucose to release energy."}},
+    {"number": 3, "text": "What is digestion?", "marks": 2, "answer": {"text": "Breaking down food into simple substances."}},
+]}
+
+
 def test_out_of_order_answer_is_found_by_its_content():
-    paper = {"questions": [
-        {"number": 1, "text": "What is photosynthesis?", "marks": 2, "answer": {"text": "Plants make food using sunlight, water and carbon dioxide."}},
-        {"number": 2, "text": "What is respiration?", "marks": 2, "answer": {"text": "Breaking down glucose to release energy."}},
-        {"number": 3, "text": "What is digestion?", "marks": 2, "answer": {"text": "Breaking down food into simple substances."}},
-    ]}
-    r = ps.parse_paper(paper)
-    sheet = "3. Digestion is breaking down food into simple substances.\n1. Plants make food using sunlight and water."
+    r = ps.parse_paper(copy.deepcopy(OUT_OF_ORDER_PAPER))
+    sheet = "3. Digestion is breaking down food into simple substances.\n1. Photosynthesis: plants make food using sunlight and water."
     texts = ps.texts_by_node(ps.segment_answers(r, sheet))
     assert texts["Q.3"].startswith("Digestion")
-    assert texts["Q.1"].startswith("Plants make food")
+    assert texts["Q.1"].startswith("Photosynthesis")
+
+
+def test_answers_are_placed_by_the_question_paper_not_the_model_answer():
+    # "1." after question 3, with words of question 1's MODEL answer but not of question 1 itself: the
+    # label reader no longer reads the model answer, so the line stays where it is (the AI search,
+    # which reads the questions, places it later — checked against the sheet).
+    r = ps.parse_paper(copy.deepcopy(OUT_OF_ORDER_PAPER))
+    sheet = "3. Digestion is breaking down food into simple substances.\n1. Plants make food using sunlight and water."
+    texts = ps.texts_by_node(ps.segment_answers(r, sheet))
+    assert "Q.1" not in texts
+    assert texts["Q.3"].endswith("1. Plants make food using sunlight and water.")
 
 
 def test_plain_number_at_line_start_is_not_a_question():
@@ -245,7 +258,9 @@ def test_grade_objective():
     assert ps.grade_objective(idx["Q.1"], "Option B").score == 1
     assert ps.grade_objective(idx["Q.1"], "Mitochondria").score == 1
     assert ps.grade_objective(idx["Q.1"], "(c)").score == 0
-    assert ps.grade_objective(idx["Q.1"], "(b) or (c)") is None          # two options picked
+    # Two options picked: no marks by rule and flagged for the teacher — never sent to the model.
+    two = ps.grade_objective(idx["Q.1"], "(b) or (c)")
+    assert two.score == 0 and two.confidence < 0.5 and "Could not read which option" in two.reasoning
     assert ps.grade_objective(idx["Q.1"], "ख").score == 1                # Hindi letter
     assert ps.grade_objective(idx["Q.2"], "True").score == 1
     assert ps.grade_objective(idx["Q.2"], "F").score == 0

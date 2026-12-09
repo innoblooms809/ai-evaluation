@@ -4,6 +4,8 @@ venv/
 
 # Model cache and training outputs
 model_cache/
+# Uploaded model answers placed on their papers (KEY_MAP_CACHE_DIR)
+cache/
 outputs/
 results.json
 *.egg-info/

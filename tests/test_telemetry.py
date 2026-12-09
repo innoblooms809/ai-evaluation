@@ -206,15 +206,23 @@ def evaluating_vl(monkeypatch):
     return model
 
 
-def test_dashboard_shows_the_last_evaluation(evaluating_vl):
+def test_dashboard_shows_the_last_evaluation(evaluating_vl, monkeypatch):
     from fastapi.testclient import TestClient
+
+    async def no_ocr_server():          # the report asks the OCR server for its records: none here
+        return {"available": False, "url": "http://localhost:8000/telemetry/documents", "error": "test",
+                "documents": []}
+
+    monkeypatch.setattr(p, "_ocr_documents", no_ocr_server)
     with TestClient(p.app) as client:
         r = client.post("/evaluate-text", json={"student_id": "S7", "exam_id": "E7", "paper": PAPER,
                                                 "student_answer_text": STUDENT},
-                        headers={"X-Trace-Thread-Id": "sheet-123"})
+                        headers={"X-Trace-Thread-Id": "sheet-123", "X-Trace-Run-Id": "sheet-123-run1"})
         assert r.status_code == 200, r.text
-        page = client.get("/dashboard")
-        assert page.status_code == 200 and "OCR &amp; AI evaluation" in page.text
+        page = client.get("/dashboard")          # the old address leads to the report
+        assert page.status_code == 200 and "evaluation report" in page.text and "/report/data" in page.text
+        report_rows = client.get("/report/data").json()["rows"]
+        assert report_rows[0]["ai"]["backend_run_id"] == "sheet-123-run1" and report_rows[0]["sheet"] == "123"
         overview = client.get("/telemetry/overview").json()
         assert overview["runs"][0]["meta"]["exam_id"] == "E7"
         assert overview["langsmith"]["enabled"] is False
@@ -222,6 +230,11 @@ def test_dashboard_shows_the_last_evaluation(evaluating_vl):
         assert client.get("/telemetry/runs/nope").status_code == 404
 
     assert run["status"] == "ok" and run["meta"]["thread_id"] == "sheet-123"
+    # Kept for the report: the backend's run id (also sent to the OCR server), the text's length,
+    # the device, and the CPU time the run used.
+    assert run["meta"]["backend_run_id"] == "sheet-123-run1" and run["meta"]["ocr_chars"] == len(STUDENT)
+    assert run["meta"]["device"] in ("cpu", "cuda")
+    assert telemetry.process_cpu_seconds() is None or run["resources"]["cpu_s"] >= 0
     assert [a["name"] for a in run["agents"]][:2] == ["exam_cache_loader", "student_ocr_normalizer"]
     assert len(run["agents"]) == 9
     assert run["calls"] and all(c["purpose"] != "model" for c in run["calls"])
