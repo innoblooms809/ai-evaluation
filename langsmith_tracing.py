@@ -4,8 +4,8 @@ langsmith_tracing.py — LangSmith traces for the ViaExam Python services.
 The same file ships with the AI evaluator (AI--main) and the OCR server (AI-OCR); each server
 calls configure() once with its own name.
 
-On when LANGSMITH_TRACING=true and LANGSMITH_API_KEY are set (each server reads its git-ignored
-.env.local). Traces go to the agent address LANGSMITH_AGENT_ID + LANGSMITH_AGENT_ENVIRONMENT
+On when LANGSMITH_TRACING=true and LANGSMITH_API_KEY are set (the evaluator reads its git-ignored
+.env). Traces go to the agent address LANGSMITH_AGENT_ID + LANGSMITH_AGENT_ENVIRONMENT
 (langsmith>=0.15; LANGSMITH_PROJECT must not be set next to it, or the SDK traces nothing). Both
 servers report to the same agent; the `service` metadata tells them apart.
 

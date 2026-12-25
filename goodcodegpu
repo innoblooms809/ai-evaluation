@@ -102,7 +102,7 @@ torch.set_num_threads(OPTIMAL_TORCH_THREADS)
 PIPELINE_VERSION = "6.2.0"
 PROMPT_VERSION = "v6.2"
 VL_MODEL_VERSION = "Qwen2.5-VL-3B-Instruct"
-OCR_SERVER_URL = os.getenv("OCR_SERVER_URL", "http://151.185.34.160:8000/ocrOutput")
+from ocr_routing import request_ocr
 DEFAULT_MAX_MARKS = 5
 MAX_LLM_RETRIES = 2
 MAX_EVAL_CONCURRENCY = 3          # Controlled GPU concurrency (2-4 optimal for single GPU)
@@ -3850,7 +3850,7 @@ async def evaluate_paper_endpoint(
             default_max_marks=max_marks,
             student_page_images=student_page_images,
             answer_key_page_images=answer_key_page_images,
-            input_source=f"evaluate-paper (student file '{student_file.filename}' via OCR {OCR_SERVER_URL})",
+            input_source=f"evaluate-paper (student file '{student_file.filename}' via OCR)",
         )
     finally:
         cleanup_session_images(session_id)
@@ -3907,15 +3907,15 @@ async def _call_ocr_server(file_bytes: bytes, filename: str) -> str:
     client = get_ocr_client()
     t_ocr = time.time()
     try:
-        response = await client.post(OCR_SERVER_URL, files={"file": (filename, file_bytes)})
+        server, response = await request_ocr(lambda target: client.post(target, files={"file": (filename, file_bytes)}))
         response.raise_for_status()
     except Exception as e:
-        logger.error(f"[OCR] FAILED for {filename} at {OCR_SERVER_URL}: {e} — evaluation aborted (HTTP 502)")
+        logger.error(f"[OCR] FAILED for {filename}: {e} — evaluation aborted (HTTP 502)")
         raise HTTPException(502, f"OCR server error: {str(e)}")
     text = response.json().get("combined_markdown", "")
     words = len(text.split())
     log = logger.warning if words < 10 else logger.info
-    log(f"[OCR] {filename}: {words} words returned in {time.time() - t_ocr:.1f}s"
+    log(f"[OCR] {filename} via {server}: {words} words returned in {time.time() - t_ocr:.1f}s"
         + (" — OCR output is (almost) EMPTY, marks will be wrong" if words < 10 else ""))
     return text
 

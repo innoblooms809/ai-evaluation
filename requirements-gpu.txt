@@ -1,0 +1,3 @@
+# Optional FlashAttention-2 for BF16 evaluation on supported Linux NVIDIA GPUs.
+# Install after the base environment. See the Linux production section in README.md.
+flash-attn>=2,<3 ; sys_platform == "linux"

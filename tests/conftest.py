@@ -1,6 +1,6 @@
 """Test settings: test runs send no LangSmith traces and write no telemetry files.
 
-.env.local turns tracing on for the real server. pipeline6 never lets .env.local override a
+.env turns tracing on for the real server. pipeline6 never lets .env override a
 variable that is already set, so the values set here (before any test imports pipeline6) win.
 Each test keeps the placed model answers (KEY_MAP_CACHE_DIR) in its own folder, so no test
 reads another's from disk.

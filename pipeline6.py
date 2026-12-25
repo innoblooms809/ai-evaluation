@@ -29,9 +29,9 @@ Endpoints:
     GET  /telemetry/overview, /telemetry/runs/{id|last} — per-run data (telemetry.py)
 
 Tracing: LangSmith, when LANGSMITH_TRACING=true + LANGSMITH_API_KEY (+ LANGSMITH_AGENT_ID /
-LANGSMITH_AGENT_ENVIRONMENT) are set — put them in the git-ignored .env.local (langsmith_tracing.py).
+LANGSMITH_AGENT_ENVIRONMENT) are set — put them in the git-ignored .env (langsmith_tracing.py).
 
-Saved on this machine (logs/, git-ignored), each kept for the days set in .env.local (0 keeps all):
+Saved on this machine (logs/, git-ignored), each kept for the days set in .env (0 keeps all):
     logs/pipeline6-YYYY-MM-DD.log        the console messages   LOG_KEEP_DAYS=14 (log_files.py)
     logs/telemetry/runs-YYYY-MM-DD.jsonl the report's records   TELEMETRY_KEEP_DAYS=14 (telemetry.py)
 
@@ -72,27 +72,8 @@ from datetime import datetime
 from contextlib import asynccontextmanager
 
 
-def _load_local_env(path: str) -> None:
-    """KEY=VALUE lines of the git-ignored .env.local (secrets such as the LangSmith key) into the
-    environment; a variable already set in the real environment wins. Read before langgraph and
-    langsmith are imported, so they see it."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            for raw in f:
-                line = raw.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, value = line.split("=", 1)
-                key = key.strip().removeprefix("export ").strip()
-                if key and key not in os.environ:
-                    os.environ[key] = value.strip().strip('"').strip("'")
-    except FileNotFoundError:
-        pass
-    except Exception as e:
-        print(f"[pipeline6] Could not read {path}: {e}", file=sys.stderr)
-
-
-_load_local_env(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env.local"))
+from ocr_routing import OCR_SERVER_URL, request_ocr, telemetry_url
+from contextlib import AsyncExitStack
 
 from typing_extensions import TypedDict
 from langgraph.graph import StateGraph, START, END
@@ -138,7 +119,7 @@ import log_files  # noqa: E402
 import telemetry  # noqa: E402
 # One row per evaluation (its OCR + its AI marking) for GET /report — pure Python.
 import report  # noqa: E402
-# LangSmith traces: off unless LANGSMITH_TRACING=true and LANGSMITH_API_KEY are set (.env.local).
+# LangSmith traces: off unless LANGSMITH_TRACING=true and LANGSMITH_API_KEY are set (.env).
 import langsmith_tracing as lst  # noqa: E402
 
 # ── CPU / Multi-Core Optimizations ──
@@ -157,10 +138,8 @@ PIPELINE_VERSION = "6.2.0"
 PROMPT_VERSION = "v6.2"
 VL_MODEL_VERSION = "Qwen2.5-VL-3B-Instruct"
 lst.configure("ai-evaluator", PIPELINE_VERSION)
-OCR_SERVER_URL = os.getenv("OCR_SERVER_URL", "http://151.185.34.160:8000/ocrOutput")
+
 DEFAULT_MAX_MARKS = 5
-MAX_LLM_RETRIES = 2
-MAX_EVAL_CONCURRENCY = 3          # Controlled GPU concurrency (2-4 optimal for single GPU)
 MAX_QUESTIONS_SUPPORTED = 100
 # Pages of a sheet turned into images (diagrams, whole-sheet fallback). 40 covers a 35-page
 # answer booklet; the OCR server reads up to 40 pages too (OCR_MAX_PAGES).
@@ -311,8 +290,17 @@ _vl_processor = None
 # // Set USE_4BIT_QUANTIZATION = True for smaller GPUs (12GB/16GB/24GB VRAM RTX 3090/4090).
 USE_4BIT_QUANTIZATION = os.getenv("USE_4BIT_QUANTIZATION", "false").lower() == "true"
 
-# // Set MAX_EVAL_CONCURRENCY = 8 for 80GB VRAM / 24+ CPU Core enterprise servers to evaluate 8 questions in parallel!
-MAX_EVAL_CONCURRENCY = int(os.getenv("MAX_EVAL_CONCURRENCY", "8"))
+def _eval_limit(name: str, default: int, minimum: int = 1, legacy: str = "") -> int:
+    device = "GPU" if IS_CUDA else "CPU"
+    value = os.getenv(f"EVAL_{device}_{name}", str(default))
+    if legacy:
+        value = os.getenv(legacy, value)
+    return max(minimum, int(value))
+
+
+MAX_EVAL_CONCURRENCY = _eval_limit("QUESTION_CONCURRENCY", 8, legacy="MAX_EVAL_CONCURRENCY")
+MAX_LLM_RETRIES = _eval_limit("MAX_RETRIES", 2, minimum=0)
+EVAL_MAX_OUTPUT_TOKENS = _eval_limit("MAX_OUTPUT_TOKENS", 1200)
 
 # // GPU precision (accuracy first):
 # //   "float32"  = DEFAULT. Full precision, same as CPU, so server marks match local
@@ -629,7 +617,7 @@ def ask_model(purpose: str, prompt: str, *, question: str = "", detail: str = ""
     """One model call, labelled for the dashboard and LangSmith: what it is for (a key of
     telemetry.PURPOSES) and which question / page it is about. Calls generate_with_vl by name,
     so a test that replaces generate_with_vl still catches every call."""
-    kwargs: Dict[str, Any] = {"max_new_tokens": max_new_tokens}
+    kwargs: Dict[str, Any] = {"max_new_tokens": min(max_new_tokens, EVAL_MAX_OUTPUT_TOKENS)}
     if image_paths is not None:
         kwargs["image_paths"] = image_paths
     with telemetry.labels(purpose=purpose, question=question or None, detail=detail or None):
@@ -6204,7 +6192,7 @@ INTERNAL_API_TOKEN = os.getenv("INTERNAL_API_TOKEN", "").strip()
 # /report (and /dashboard, which leads to it) are only the page: its data (/report/data, /telemetry/*)
 # and deleting data (/report/clear) need the token.
 OPEN_PATHS = {"/health", "/ready", "/dashboard", "/report"}
-MAX_CONCURRENT_EVALUATIONS = max(1, int(os.getenv("MAX_CONCURRENT_EVALUATIONS", "1")))
+MAX_CONCURRENT_EVALUATIONS = _eval_limit("MAX_CONCURRENT", 1, legacy="MAX_CONCURRENT_EVALUATIONS")
 MAX_WAITING_EVALUATIONS = max(0, int(os.getenv("MAX_WAITING_EVALUATIONS", "4")))
 _evaluation_slots = threading.BoundedSemaphore(MAX_CONCURRENT_EVALUATIONS)
 _inflight_lock = threading.Lock()
@@ -6500,7 +6488,9 @@ async def _ocr_documents() -> Dict[str, Any]:
     the OCR server can't be read — the report then says so instead of showing no OCR."""
     url = _ocr_telemetry_url()
     try:
-        response = await get_ocr_client().get(url, params={"limit": 200}, timeout=10.0, headers=_ocr_headers())
+        url, response = await request_ocr(
+            lambda target: get_ocr_client().get(target, params={"limit": 200}, timeout=10.0,
+                                                headers=_ocr_headers()), telemetry=True)
         response.raise_for_status()
         return {**response.json(), "available": True, "url": url}
     except Exception as e:
@@ -6591,7 +6581,7 @@ async def report_clear(req: ReportClearRequest):
     if not doc_ids and req.scope != "all" and not hidden:
         return result
     payload: Dict[str, Any] = {"all": True} if req.scope == "all" else {"ids": sorted(set(doc_ids) | hidden)}
-    url = _ocr_telemetry_url() + "/delete"
+    url = (ocr.get("url") or _ocr_telemetry_url()) + "/delete"
     try:
         response = await get_ocr_client().post(url, json=payload, timeout=30.0, headers=_ocr_headers())
         if response.status_code in (404, 405):
@@ -6641,9 +6631,7 @@ def _ocr_telemetry_url() -> str:
     override = os.getenv("OCR_TELEMETRY_URL", "").strip()
     if override:
         return override
-    from urllib.parse import urlsplit
-    parts = urlsplit(OCR_SERVER_URL)
-    return f"{parts.scheme}://{parts.netloc}/telemetry/documents"
+    return telemetry_url(OCR_SERVER_URL)
 
 
 @app.get("/telemetry/ocr")
@@ -6651,10 +6639,10 @@ async def telemetry_ocr(limit: int = 50):
     """The OCR server's last documents (pages, tokens per page, time, GPU), for the dashboard's OCR
     and Sheets tabs. Never fails: {"available": false, "error"} when the OCR server can't be read."""
     url = _ocr_telemetry_url()
-    token = os.getenv("OCR_SERVER_TOKEN", "").strip()
     try:
-        response = await get_ocr_client().get(url, params={"limit": limit}, timeout=5.0,
-                                              headers={"X-Internal-Token": token} if token else None)
+        url, response = await request_ocr(
+            lambda target: get_ocr_client().get(target, params={"limit": limit}, timeout=5.0,
+                                                headers=_ocr_headers()), telemetry=True)
         if response.status_code == 404:
             return {"available": False, "url": url,
                     "error": "this OCR server has no /telemetry/documents yet: deploy the new ocr_server.py"}
@@ -6671,13 +6659,15 @@ _ocr_watch: Dict[str, Any] = {"version": None, "connected": False, "clients": 0,
 
 async def _watch_ocr() -> None:
     import asyncio
-    url = _ocr_telemetry_url().rsplit("/", 1)[0] + "/stream"
-    token = os.getenv("OCR_SERVER_TOKEN", "").strip()
     delay = 5.0
     while _ocr_watch["clients"] > 0:
         try:
-            async with get_ocr_client().stream("GET", url, headers={"X-Internal-Token": token} if token else None,
-                                               timeout=httpx.Timeout(None, connect=5.0)) as response:
+            async with AsyncExitStack() as stack:
+                def connect(target):
+                    stream_url = target.rsplit("/", 1)[0] + "/stream"
+                    return stack.enter_async_context(get_ocr_client().stream(
+                        "GET", stream_url, headers=_ocr_headers(), timeout=httpx.Timeout(None, connect=5.0)))
+                _, response = await request_ocr(connect, telemetry=True)
                 if response.status_code != 200:
                     raise RuntimeError(f"HTTP {response.status_code}")
                 _ocr_watch["connected"], delay = True, 5.0
@@ -6947,7 +6937,7 @@ async def evaluate_paper_endpoint(
                 default_max_marks=max_marks,
                 student_page_images=student_page_images,
                 answer_key_page_images=answer_key_page_images,
-                input_source=f"evaluate-paper (student file '{student_file.filename}' via OCR {OCR_SERVER_URL})",
+                input_source=f"evaluate-paper (student file '{student_file.filename}' via OCR)",
                 student_ocr=student_ocr,
             )
         finally:
@@ -7048,22 +7038,22 @@ async def _call_ocr_server_full(file_bytes: bytes, filename: str) -> Tuple[str, 
     t_ocr = time.time()
     token = os.getenv("OCR_SERVER_TOKEN", "").strip()
     with lst.span(f"ocr · {filename}", run_type="tool",
-                  inputs={"file": filename, "bytes": len(file_bytes), "server": OCR_SERVER_URL}) as span:
+                  inputs={"file": filename, "bytes": len(file_bytes), "primary_server": OCR_SERVER_URL}) as span:
         # The trace headers make the OCR server's own runs part of this trace.
         headers = {**({"X-Internal-Token": token} if token else {}), **lst.outbound_headers()}
         try:
-            response = await client.post(OCR_SERVER_URL, files={"file": (filename, file_bytes)}, headers=headers or None)
+            server, response = await request_ocr(lambda target: client.post(target, files={"file": (filename, file_bytes)}, headers=headers or None))
             response.raise_for_status()
         except Exception as e:
-            logger.error(f"[OCR] FAILED for {filename} at {OCR_SERVER_URL}: {e} — evaluation aborted (HTTP 502)")
+            logger.error(f"[OCR] FAILED for {filename}: {e} — evaluation aborted (HTTP 502)")
             raise HTTPException(502, f"OCR server error: {str(e)}")
         body = response.json()
         text = body.get("combined_markdown", "")
         words = len(text.split())
         log = logger.warning if words < 10 else logger.info
-        log(f"[OCR] {filename}: {words} words returned in {time.time() - t_ocr:.1f}s"
+        log(f"[OCR] {filename} via {server}: {words} words returned in {time.time() - t_ocr:.1f}s"
             + (" — OCR output is (almost) EMPTY, marks will be wrong" if words < 10 else ""))
-        span.end(outputs={"pages": body.get("total_pages"), "words": words, "characters": len(text),
+        span.end(outputs={"server": server, "pages": body.get("total_pages"), "words": words, "characters": len(text),
                           "average_confidence": body.get("average_confidence"),
                           "warnings": body.get("warnings") or [], "seconds": round(time.time() - t_ocr, 2),
                           "layout": body.get("schema_version") or "none"})

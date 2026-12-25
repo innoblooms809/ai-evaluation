@@ -5,7 +5,7 @@ What the console window shows (this server's messages, warnings and errors, and 
 not the one line per web request) is also written to <folder>/<name>-YYYY-MM-DD.log. A new file
 starts each day and files are never renamed, so it works on Windows while a file is open elsewhere.
 
-Settings, read when the server starts (environment variables or the server's .env.local):
+Settings, read when the server starts (environment variables or the server's .env):
     LOG_SAVE=false      no files (the console is unchanged)
     LOG_DIR=<folder>    where the files go (default: logs/ next to this file, which git ignores;
                         a relative folder is taken from this file's folder)

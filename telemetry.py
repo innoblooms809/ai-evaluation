@@ -15,7 +15,7 @@ logs/telemetry/runs-YYYY-MM-DD.jsonl (TELEMETRY_SAVE=false turns that off), so t
 history across restarts. Files dated more than TELEMETRY_KEEP_DAYS days ago (default 14; 0 keeps them
 all) are deleted when the server starts and when a new day begins. Prompts and replies are kept only
 with TELEMETRY_SAVE_TEXT=true (they hold student answers). The settings come from the environment
-or .env.local; a trailing "# note" is ignored and a value that is not valid means the default.
+or .env; a trailing "# note" is ignored and a value that is not valid means the default.
 
 Pure Python; torch and psutil are used when present. Nothing here may break an evaluation.
 """

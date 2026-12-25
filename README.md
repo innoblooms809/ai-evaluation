@@ -97,7 +97,53 @@ python scripts/infer.py --adapter-path outputs/checkpoints/final \
 ## Evaluation service on the CPU or the GPU
 
 `pipeline6.py` (the evaluation API, port 8006) runs its model where `EVAL_DEVICE` says. Set it before
-the service starts:
+the service starts. The process environment takes priority over the private, Git-ignored `.env`.
+Move existing `.env.local` settings such as OCR_SERVER_URL and LangSmith credentials into `.env`.
+The output limit caps each call. Smaller per-task budgets still apply. Zero retries disables
+repeat grading attempts. Legacy MAX_EVAL_CONCURRENCY and MAX_CONCURRENT_EVALUATIONS override
+their device-specific equivalents.
+
+```dotenv
+EVAL_DEVICE=auto
+
+# CPU
+EVAL_CPU_MAX_OUTPUT_TOKENS=1200
+EVAL_CPU_MAX_RETRIES=2
+EVAL_CPU_QUESTION_CONCURRENCY=8
+EVAL_CPU_MAX_CONCURRENT=1
+
+# GPU
+EVAL_GPU_MAX_OUTPUT_TOKENS=1200
+EVAL_GPU_MAX_RETRIES=2
+EVAL_GPU_QUESTION_CONCURRENCY=8
+EVAL_GPU_MAX_CONCURRENT=1
+GPU_DTYPE=float32
+GPU_MEMORY_FRACTION=0.45
+USE_4BIT_QUANTIZATION=false
+
+# Queue and page limits
+MAX_WAITING_EVALUATIONS=4
+PAGE_IMAGE_MAX_PAGES=40
+WHOLE_SHEET_MAX_PAGES=40
+
+# Optional settings
+# HF_TOKEN=
+# WANDB_API_KEY=
+# WANDB_PROJECT=
+# DATA_DIR=
+# OUTPUT_DIR=
+# CACHE_DIR=
+# LANGSMITH_TRACING=
+# LANGSMITH_ENDPOINT=
+# LANGSMITH_API_KEY=
+# LANGSMITH_AGENT_ID=
+# LANGSMITH_AGENT_ENVIRONMENT=
+OCR_SERVER_URL=http://localhost:8000/ocrOutput
+# Optional remote endpoint. Only connection failures trigger fallback.
+OCR_FALLBACK_URL=
+# OCR_SERVER_TOKEN=
+```
+
 
 | `EVAL_DEVICE` | Runs on |
 |---------------|---------|
@@ -112,9 +158,44 @@ python -m uvicorn pipeline6:app --host 0.0.0.0 --port 8006
 
 - The GPU needs the CUDA build of PyTorch in the Python that runs the service (see `requirements.txt`).
   `python gpu_check.py` tells you whether this Python can use the GPU.
-- Marks do not depend on the device: the model runs in float32 on both (`GPU_DTYPE`, default `float32`).
+- CPU uses float32. GPU defaults to float32. Changing precision can affect marks.
 - `GET /health` shows `cuda` (the device in use) and `device_setting`.
 - The OCR server has the same switch, `OCR_DEVICE` (AI-OCR README).
+
+### Linux production
+
+Run from the evaluator directory in its own Python environment with `requirements.txt` installed.
+For GPU use, install matching CUDA builds of PyTorch and torchvision first. Keep the private
+`.env` on the server. The launcher starts one evaluator on port 8006 without reload.
+Start OCR separately on port 8000 or configure `OCR_SERVER_URL` for another machine.
+
+```bash
+source venv/bin/activate
+python run_production.py
+```
+
+To require CUDA on an L4, use this command in place of the last line. BF16 reduces weight
+memory compared with float32. The default `GPU_MEMORY_FRACTION=0.45` can leave too little
+room for float32, especially when sharing the GPU with OCR.
+
+```bash
+EVAL_DEVICE=gpu GPU_DTYPE=bfloat16 python run_production.py
+```
+
+From a second terminal, run `curl -fsS http://127.0.0.1:8006/ready` to check that the model
+loaded and generated a test reply. The launcher listens on all interfaces. Restrict access
+to trusted clients and set `INTERNAL_API_TOKEN` before exposing it to a network.
+
+**Optional GPU acceleration.** Qwen2.5-VL uses PyTorch SDPA without extra kernels. For BF16
+on a compatible Linux CUDA system, you can install [FlashAttention-2](https://github.com/Dao-AILab/flash-attention#installation-and-features)
+once in the evaluator environment before starting the service. Building it may require
+the CUDA toolkit and a C++ compiler. The launcher never installs packages.
+
+```bash
+python -m pip install packaging psutil ninja setuptools wheel
+MAX_JOBS=4 python -m pip install --no-build-isolation -r requirements-gpu.txt "torch==$(python -c 'import torch; print(torch.__version__)')"
+python -m pip check
+```
 
 ## Configuration
 

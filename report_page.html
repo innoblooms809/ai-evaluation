@@ -310,7 +310,7 @@ function render() {
 function kv(rows) {
   return `<div class="kv">${rows.filter(Boolean).map(([k, v]) => `<div>${esc(k)}</div><div>${v}</div>`).join("")}</div>`;
 }
-// Where a server saves files, and for how many days: the setting in its .env.local decides (0 keeps all).
+// Where a server saves files, and for how many days: the setting in its .env decides (0 keeps all).
 function savedFiles(folder, days, setting, offNote) {
   if (!folder) return `<span class="muted">not saved (${esc(offNote)})</span>`;
   const kept = !known(days) ? NR : days === 0 ? `kept for good (${esc(setting)}=0)` : `kept ${int(days)} days (${esc(setting)})`;
