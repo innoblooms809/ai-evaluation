@@ -397,6 +397,10 @@ def outbound_headers() -> Dict[str, str]:
     thread = thread_id()
     if thread:
         headers[THREAD_HEADER] = thread
+    # Match the OCR document and evaluation in local logs even with tracing disabled.
+    backend_run = inbound_info().get("backend_run_id")
+    if backend_run:
+        headers[RUN_HEADER] = backend_run
     return headers
 
 

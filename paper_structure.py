@@ -854,6 +854,7 @@ class AnswerSegment:
     # The question number the student wrote, when the whole answer answers another question and was
     # moved there (_renumber_by_content): "Q.23" for an answer numbered 23 that answers 26.
     renumbered_from: Optional[str] = None
+    recovered_heading: bool = False
 
 
 # The OCR misspells the Hindi words for "question" / "answer" often — "परश्न 6.", "परश्चन 8:",
@@ -1182,6 +1183,7 @@ class _Reader:
         self.side: Optional[PaperNode] = None   # main or OR side of the current question
         self.node: Optional[PaperNode] = None   # deepest node reached
         self.list_no: Optional[int] = None      # last number read as a list item inside an answer
+        self.roman_group: Optional[str] = None
         self.weights = weights if weights is not None else paper_weights(roots)
         self.side_label = False                 # the last reference named a side: "(a)" / "(b)", "विकल्प (ii)"
         self.head: Optional[Tuple[int, bool]] = None   # last line's question number: (number, read as a label)
@@ -1206,6 +1208,7 @@ class _Reader:
         return self.by_number.get(node.ordinal, node) if node.depth == 0 else node
 
     def enter(self, number: int, alt: bool = False) -> PaperNode:
+        self.roman_group = None
         root = self.by_number[number]
         if alt and root.alternative is not None:
             root = root.alternative
@@ -1224,12 +1227,12 @@ class _Reader:
         self.node = self.side
         return True
 
-    def resolve_part(self, tok: str) -> Optional[PaperNode]:
+    def resolve_part(self, tok: str, *, exact_only: bool = False) -> Optional[PaperNode]:
         """A part label written on its own line: the current part's own part, a sibling,
         or a part higher up — strict labels first, then other numberings."""
         if self.side is None:
             return None
-        for strict in (True, False):
+        for strict in ((True,) if exact_only else (True, False)):
             node = self.node or self.side
             while True:
                 child = _child_for_token(node, tok, strict)
@@ -1245,7 +1248,7 @@ class _Reader:
         return None
 
 
-def _descend(node: PaperNode, tail: str) -> Tuple[PaperNode, str]:
+def _descend(node: PaperNode, tail: str, reader: _Reader) -> Tuple[PaperNode, str]:
     """Follow labels written right after a reference: "(b)(ii)", "b (ii)", "b.ii", "bii"."""
     while node.children:
         tail = re.sub(r"^[.\-\s]+", "", tail) if re.match(r"^[.\-]\s*[a-zA-Z(]", tail) else tail
@@ -1271,7 +1274,10 @@ def _descend(node: PaperNode, tail: str) -> Tuple[PaperNode, str]:
             if second is None:
                 break
             node, tail = second, tail[end:]
+            reader.roman_group = first.id
             continue
+        # "Q1 i) Mercury" starts the same sequence as "Q1" then "i) Mercury".
+        reader.roman_group = node.id if _is_roman(tok) else None
         node, tail = child, tail[end:]
         tail = re.sub(r"^\s*[.):\-]{1,3}\s*", "", tail)
     return node, tail.strip()
@@ -1380,7 +1386,14 @@ def _parse_reference(line: str, reader: _Reader, peek: str = "",
             # Students number points inside an answer ("1. Mitochondria  2. Ribosome"), and
             # sometimes answer out of order. A bare number that goes back, or continues such
             # a list, starts a question only if what follows reads like that question's answer.
-            if number <= current or (reader.list_no is not None and number == reader.list_no + 1):
+            previous = reader.node
+            if (previous and previous.parent and previous.parent.numbering == "numeric"
+                    and previous.ordinal + 1 == number <= len(previous.parent.children)
+                    and not text_after and peek.startswith("→")):
+                # The next row of the same numbered group, with the booklet's
+                # answer arrow on the next line. An explicit Q number still wins.
+                is_ref = False
+            elif number <= current or (reader.list_no is not None and number == reader.list_no + 1):
                 if _choice_answer(root, text_after):
                     is_ref = True   # "9.) C" in a run of MCQ answers written out of order
                 else:
@@ -1404,7 +1417,7 @@ def _parse_reference(line: str, reader: _Reader, peek: str = "",
             if or_m and alt and side is None:
                 tail = (after[sep.end():] if sep else after)[or_m.end():]
             tail = _drop_repeated_number(tail, number)
-            node, tail = _descend(root_node, tail)
+            node, tail = _descend(root_node, tail, reader)
             reader.node = node
             return node, tail, alt
 
@@ -1420,7 +1433,12 @@ def _parse_reference(line: str, reader: _Reader, peek: str = "",
         if not s.lstrip().startswith("(") and len(tok) == 1 and tok.isupper():
             parent = reader.node if reader.node is not None and reader.node.children else (
                 reader.node.parent if reader.node is not None and reader.node.parent is not None else reader.side)
-            if parent is None or parent.numbering != "upper":
+            # After A.1, A.2, ... the next "B)" belongs to the upper-case
+            # section one level up, even though the last parent used numbers.
+            section = reader.resolve_part(tok, exact_only=True)
+            if (parent is None or parent.numbering != "upper") and not (
+                section and section.parent and section.parent.numbering == "upper"
+            ):
                 return None, s, False
         side = _or_side(main, tok)
         if side is not None:
@@ -1428,12 +1446,19 @@ def _parse_reference(line: str, reader: _Reader, peek: str = "",
             if node is not None:
                 reader.side_label = True
                 tail = re.sub(r"^\s*[.):\-]{1,3}\s*", "", s[sm.end():]).strip()
-                node, tail = _descend(node, tail)   # "b) i) R = …": part (i) of the OR side
+                node, tail = _descend(node, tail, reader)   # "b) i) R = …": part (i) of the OR side
                 reader.node = node
                 return node, tail, side == "or"
-        node = reader.resolve_part(tok)
+        # A roman list inside a labelled answer isn't a request to start
+        # again at (a), (b) or (1), (2). Keep genuine roman parts and the
+        # alternative numbering students use directly under a group.
+        in_answer = reader.node is not None and reader.node.is_leaf
+        alternate = (in_answer and reader.node.parent is not None
+                     and reader.node.parent.id == reader.roman_group)
+        node = reader.resolve_part(tok, exact_only=in_answer and _is_roman(tok) and not alternate)
         if node is not None:
-            node, tail = _descend(node, s[sm.end():])
+            reader.roman_group = node.parent.id if _is_roman(tok) and node.parent else None
+            node, tail = _descend(node, s[sm.end():], reader)
             reader.node = node
             return node, tail, False
     return None, s, False
@@ -1511,6 +1536,189 @@ def _is_option_line(node: PaperNode, line: str) -> bool:
     return _similar(rest, options[idx]) >= 0.6 or any(_similar(rest, o) >= 0.8 for o in options) or len(rest.split()) <= 2
 
 
+_FORM_HEADER = re.compile(r"^(?:(?:[QST]\.\s*No\.|प्र\.\s*क्र\.)\s*)+$", re.I)
+_ANSWER_GUIDE = re.compile(r"(?:\\?_){3,}\s*\?\s*$")
+_ARROW_LABEL = re.compile(r"^(\d{1,2}|[a-z]|[ivx]{2,4})\s*[-—]*→\s*\?$", re.I)
+
+
+def clean_answer_sheet(text: str) -> str:
+    """Remove printed form fields before both label reading and free-text search."""
+    # OCR sometimes puts all handwritten rows of a ruled booklet on one HTML line.
+    text = re.sub(r"</tr>\s*(?=<tr\b)", "</tr>\n", text or "", flags=re.I)
+    cleaned = clean_ocr_markdown(text)
+    # Only a printed sequence of column headings, not "1. No." as an answer.
+    cleaned = re.sub(r"(?m)^1\. No\.\n+2\. No\.\n+P\. G\s*→\?\s*$", "", cleaned)
+    lines = cleaned.splitlines()
+    out: List[str] = []
+    # Only suppress a recognizable cover, never an arbitrary first page.
+    starts = [i for i, line in enumerate(lines) if PAGE_MARKER_RE.match(line)]
+    if len(starts) >= 2:
+        cover = "\n".join(lines[starts[0]+1:starts[1]])
+        if (re.search(r"barcode sticker", cover, re.I)
+                and re.search(r"question paper set code|main answer book", cover, re.I)
+                and not re.search(r"(?im)^\s*(?:q(?:uestion)?|ans)\s*[.)-]?\s*\d", cover)):
+            del lines[starts[0]+1:starts[1]]
+    # Some ruled forms put a handwritten label and its arrow in separate
+    # rows. Only normalize these in a run, never a single reaction arrow.
+    arrows = sum(bool(re.search(r"→\s*\?$", s)) for s in lines) >= 2
+    for i, line in enumerate(lines):
+        if _FORM_HEADER.fullmatch(line):
+            continue
+        if arrows:
+            if re.fullmatch(r"[-—]*→\s*\??", line):
+                continue
+            following = next((s for s in lines[i+1:i+3] if s), "")
+            if line.isdecimal() and re.fullmatch(r"[-—]*→\s*\?", following):
+                line += ")"
+            label = _ARROW_LABEL.fullmatch(line)
+            if label and label[1].lower() != "q":
+                line = label[1] + ")"
+            line = re.sub(r"^→\s*([ivx]+)$", r"\1)", line)
+        if _ANSWER_GUIDE.search(line):
+            line = _ANSWER_GUIDE.sub("", line).rstrip()
+            if line.isdecimal():
+                line += "."
+        out.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out))
+
+
+def _restore_section_starts(roots: Sequence[PaperNode], lines: List[str]) -> Dict[int, str]:
+    """Restore a missing parent only when the paper identifies a unique group.
+
+    Require consecutive printed labels and distinctive terms from the corresponding
+    questions. Never consult the answer key or replace a valid question number.
+    """
+    starts: Dict[int, str] = {}
+    numbers = {root.ordinal for root in roots}
+    candidates = []
+    previous_empty = False
+    has_page = False
+    seen_text = False
+    for i, line in enumerate(lines):
+        if PAGE_MARKER_RE.match(line):
+            previous_empty = has_page and not seen_text
+            has_page, seen_text = True, False
+            continue
+        if not line:
+            continue
+        # A bare, out-of-range number followed by a second part number ("9.) 1)").
+        head = re.fullmatch(r"(?:Q[.)]?\s*)?(\d{1,3})[.)]{1,2}\s+\(?(\d{1,2})[.)]{1,2}", line, re.I)
+        if head and int(head[1]) not in numbers:
+            candidates.append((i, head[2]))
+        elif previous_empty and not seen_text:
+            if re.match(r"^\(?[a-z][.)]", line, re.I):
+                candidates.append((i, None))
+            elif re.fullmatch(r"\d{1,2}[.)]", line):
+                # A bare item number after a lost page can also be a main
+                # question. Only restore its parent for a unique, strong
+                # match that the main question itself does not support.
+                words = set()
+                for row in lines[i+1:i+9]:
+                    if PAGE_MARKER_RE.match(row) or _MAIN_RE.match(row) or _SUB_RE.match(row):
+                        break
+                    words.update(_words(row))
+                token = line[:-1]
+                main = next((r for r in roots if r.ordinal == int(token)), None)
+                if len(words) >= 3:
+                    options = [(root, group) for root in roots for group in root.children
+                               if group.numbering == "numeric" and any(
+                                   leaf.is_leaf and leaf.token == token
+                                   and len(words & _words(leaf.text)) >= 3 for leaf in group.children)]
+                    if len(options) == 1:
+                        root, group = options[0]
+                        # A root includes its descendants in _node_ref_text.
+                        # The matching child cannot count against itself.
+                        if main is root or not main or not (words & _words(_node_ref_text(main))):
+                            starts[i] = root.id
+                            lines[i] = f"Q.{root.ordinal} ({group.token}) {line}"
+        seen_text = True
+    if not candidates:
+        return starts
+
+    owners: Dict[str, set] = {}
+    for leaf in leaves(roots):
+        for word in _words(_node_ref_text(leaf)):
+            if len(word) >= 4:
+                owners.setdefault(word, set()).add(leaf.id)
+    for i, part in candidates:
+        # Do not borrow evidence from a later question or a different page.
+        labels = []
+        for line in lines[i + int(part is not None):i + 32]:
+            if PAGE_MARKER_RE.match(line) or _MAIN_RE.match(line):
+                break
+            m = _SUB_RE.match(line)
+            if m:
+                token = (m["p"] or m["b"]).lower()
+                if len(token) == 1 and token.isalpha() and not _is_roman(token):
+                    labels.append((token, _words(line[m.end():])))
+        if len(labels) < 2:
+            continue
+        matches = []
+        for root in roots:
+            for group in root.children:
+                if not group.children or (part and group.token != part):
+                    continue
+                hits = set()
+                last = None
+                for tok, words in labels:
+                    child = _child_for_token(group, tok, strict=True)
+                    if not child or (last is not None and child.ordinal != last + 1):
+                        break
+                    hits.update(w for w in words if child.id in owners.get(w, ())
+                                and all(owner.startswith(group.id + ".") for owner in owners[w]))
+                    last = child.ordinal
+                else:
+                    if len(hits) >= (1 if part else 2):
+                        matches.append((root, group))
+        if len(matches) == 1:
+            root, group = matches[0]
+            starts[i] = root.id
+            lines[i] = f"Q.{root.ordinal} ({group.token})" + ("" if part else " " + lines[i])
+    return starts
+
+
+def _named_part_lines(roots: Sequence[PaperNode], lines: List[str]) -> Dict[int, PaperNode]:
+    """A run of headings naming the paper's items, written out of order.
+
+    Require at least three distinct, unique sibling names as headings. A name
+    merely mentioned in a sentence is not a label. Do not use the teacher key.
+    """
+    groups = {}
+    for root in roots:
+        for group in walk_side(root):
+            if len(group.children) < 3 or not all(n.is_leaf for n in group.children):
+                continue
+            names = {}
+            stems = set()
+            for child in group.children:
+                m = re.fullmatch(r"(.*?)([^\W\d_]{4,})[.:]?", child.text.strip())
+                if not m:
+                    break
+                stems.add(m[1].strip().casefold())
+                names[m[2].casefold()] = child
+            if len(stems) == 1 and len(names) == len(group.children):
+                groups[group.id] = names
+    if not groups:
+        return {}
+    hits = {}
+    for i, line in enumerate(lines):
+        m = re.fullmatch(r"(?:([a-z])\s+)?[•*−-]?\s*([^\W\d_]{4,})[.:]?", line)
+        if not m:
+            continue
+        word = m[2].casefold()
+        matches = [(gid, names[word]) for gid, names in groups.items()
+                   if word in names and (not m[1] or m[1] == names[word].token)]
+        if len(matches) == 1:
+            gid, child = matches[0]
+            hits.setdefault(gid, {})[i] = child
+    out = {}
+    for parts in hits.values():
+        if (len(parts) >= 3 and len({n.id for n in parts.values()}) == len(parts)
+                and sum(bool(PAGE_MARKER_RE.match(s)) for s in lines[min(parts):max(parts)]) <= 1):
+            out.update(parts)
+    return out
+
+
 def segment_answers(roots: Sequence[PaperNode], text: str, correct_labels: bool = True,
                     weights: Optional[Dict[str, float]] = None) -> List[AnswerSegment]:
     """Split OCR text into answer segments, each labelled with the node it answers.
@@ -1522,13 +1730,15 @@ def segment_answers(roots: Sequence[PaperNode], text: str, correct_labels: bool 
     (_place_container_text, _correct_labels_by_content). With `correct_labels`, a whole answer
     numbered as another question than the one it answers is first moved to that question, and an
     earlier copy of an answer written again further down is dropped (_renumber_by_content)."""
-    lines = clean_ocr_markdown(text).split("\n")
+    lines = clean_answer_sheet(text).split("\n")
+    restored = _restore_section_starts(roots, lines) if correct_labels else {}
     weights = weights if weights is not None else paper_weights(roots)
-    segments, heads = _read_sheet(roots, lines, weights)
+    named = _named_part_lines(roots, lines) if correct_labels else {}
+    segments, heads = _read_sheet(roots, lines, weights, named=named)
     if correct_labels:
         moves, dropped = _renumber_by_content(roots, lines, heads, weights)
         if moves or dropped:
-            segments, _ = _read_sheet(roots, lines, weights, {line: m[0] for line, m in moves.items()}, dropped)
+            segments, _ = _read_sheet(roots, lines, weights, {line: m[0] for line, m in moves.items()}, dropped, named)
             for seg in segments:
                 for line, (_target, written, end) in moves.items():
                     if line <= seg.start_line < end:
@@ -1537,11 +1747,20 @@ def segment_answers(roots: Sequence[PaperNode], text: str, correct_labels: bool 
     _place_container_text(roots, segments, weights)
     if correct_labels:
         _correct_labels_by_content(roots, segments, weights)
+    for start, root_id in restored.items():
+        end = next((line for line, _, hard in heads if hard and line > start), len(lines))
+        for seg in segments:
+            if start <= seg.start_line < end and (seg.node_id or "").startswith(root_id + "."):
+                seg.recovered_heading = True
+    for seg in segments:
+        if seg.start_line in named:
+            seg.recovered_heading = True
     return segments
 
 
 def _read_sheet(roots: Sequence[PaperNode], lines: Sequence[str], weights: Dict[str, float],
-                renumber: Optional[Dict[int, int]] = None, dropped: Optional[set] = None
+                renumber: Optional[Dict[int, int]] = None, dropped: Optional[set] = None,
+                named: Optional[Dict[int, PaperNode]] = None
                 ) -> Tuple[List[AnswerSegment], List[Tuple[int, int, bool]]]:
     """One reading of the sheet's lines, top to bottom (segment_answers): the answer segments, and
     the lines that start with a question number of the paper — (line, number, read as a label).
@@ -1558,6 +1777,7 @@ def _read_sheet(roots: Sequence[PaperNode], lines: Sequence[str], weights: Dict[
     seg_page = 1
     explicit = False
     seg_from_side = False   # the current segment was started by a side label ("(b)", "विकल्प (ii)")
+    list_point = 0
 
     def flush(end: int) -> None:
         nonlocal buf
@@ -1580,13 +1800,35 @@ def _read_sheet(roots: Sequence[PaperNode], lines: Sequence[str], weights: Dict[
             if buf:
                 buf.append("")
             continue
+        if re.fullmatch(r"Q\s*→\s*\?", stripped):
+            # A new, unreadable label. Keep the writing for retrieval, rather
+            # than appending it to the last answer on the previous page.
+            flush(i - 1)
+            cur, explicit, reader.node = None, False, reader.side
+            continue
         if _SECTION_RE.match(stripped) and len(stripped) < 60:
             continue   # "खंड - ख (व्यावहारिक व्याकरण)" was marked as the answer to 2 (v)
         # Read with Arabic labels / ordinals in the Latin form the reader knows; the answer text
         # kept is the student's own.
         parsed = _arabic_line_for_parsing(stripped)
         peek = next((l.strip() for l in lines[i + 1:i + 4] if l.strip() and not PAGE_MARKER_RE.match(l.strip())), "")
-        node, rest, saw_or = _parse_reference(parsed, reader, _arabic_line_for_parsing(peek), renumber.get(i))
+        # OCR sometimes adds Markdown numbers to the student's roman list.
+        # Confirm a run (1. i), 2. ii), ...) before ignoring a numeric label.
+        point = re.match(r"^(\d{1,2})\.\s+([ivx]+)[.)]{1,2}\s+", parsed, re.I)
+        if (point and cur and cur.is_leaf and point[2].lower() in ROMAN_INDEX
+                and int(point[1]) == ROMAN_INDEX[point[2].lower()] + 1
+                and ((point[1] == "1" and re.match(r"^2\.\s+ii[.)]", peek, re.I))
+                     or (list_point and int(point[1]) == list_point + 1))):
+            list_point = int(point[1])
+            buf.append(stripped)
+            continue
+        list_point = 0
+        if named and i in named:
+            node, rest, saw_or = named[i], stripped, False
+            reader.enter(node.ancestors()[0].ordinal)
+            reader.head = None
+        else:
+            node, rest, saw_or = _parse_reference(parsed, reader, _arabic_line_for_parsing(peek), renumber.get(i))
         if reader.head is not None:
             heads.append((i, reader.head[0], reader.head[1]))
         # The same tail in the student's own writing (labels keep their length, so it lines up).

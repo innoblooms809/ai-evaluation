@@ -305,6 +305,13 @@ def test_tracing_off_is_a_no_op():
     assert lst.outbound_headers() == {}
 
 
+def test_ocr_correlation_id_is_preserved_without_external_tracing():
+    assert not lst.enabled()
+    with lst.inbound({"X-Trace-Run-Id": "school-run-0001", "X-Internal-Token": "private"}):
+        assert lst.outbound_headers() == {"X-Trace-Run-Id": "school-run-0001"}
+    assert lst.outbound_headers() == {}
+
+
 def test_trace_shape_of_an_evaluation(evaluating_vl, fake_langsmith):
     from fastapi.testclient import TestClient
     with TestClient(p.app) as client:

@@ -162,6 +162,42 @@ python -m uvicorn pipeline6:app --host 0.0.0.0 --port 8006
 - `GET /health` shows `cuda` (the device in use) and `device_setting`.
 - The OCR server has the same switch, `OCR_DEVICE` (AI-OCR README).
 
+### Inspect one evaluation
+
+Use these settings in the evaluator's private `.env` and restart the evaluator.
+
+```env
+EVAL_LOG_TEXT=true
+LOG_SAVE=true
+LOG_KEEP_DAYS=14
+```
+
+The console and `logs/pipeline6-YYYY-MM-DD.log` show the same evaluation. Follow today's
+file from the project folder on Linux with `tail -F "logs/pipeline6-$(date +%F).log"`.
+Search for the student ID on the evaluation start line, then follow its run ID. When
+the backend supplies `X-Trace-Run-Id`, look for that backend run in both services.
+
+| Agent | What to check |
+| --- | --- |
+| 1 | The question tree, marks, attempt limits, model answers and key sources |
+| 2 | OCR characters per page before and after cleanup, and the cleaned page text |
+| 3 | Text marks, diagram marks and criteria |
+| 4 | Answer locations, confidence, fallback searches, missing and unplaced writing |
+| 5 | Placement warnings and possible duplicates |
+| 6 | Evidence selected for each part, including image pages and uncertain words |
+| 7 | Marks for text and diagrams, scoring method and feedback |
+| 8 | Raw sum across all parts, including alternatives |
+| 9 | Counted and excluded choices, comparisons for deductions, review reasons and final score |
+
+Use Agent 9's **FINAL** line for the score reported to the caller. For a missing answer,
+compare the page from Agent 2 with the placement from Agent 4 and the evidence from Agent 6.
+An image search can only run when the caller provides the original page images.
+
+Full text includes student work and the teacher's answer key. Keep logs private. Set
+`EVAL_LOG_TEXT=false` to hide the detailed text, or `LOG_SAVE=false` for console only.
+The service reads settings at startup. The process environment takes priority over the file.
+These controls are independent of telemetry and LangSmith.
+
 ### Linux production
 
 Run from the evaluator directory in its own Python environment with `requirements.txt` installed.

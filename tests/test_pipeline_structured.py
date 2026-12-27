@@ -66,6 +66,40 @@ def by_id(result):
     return {q.questionId: q for q in result.questions}
 
 
+@pytest.mark.parametrize("show_text", [True, False])
+def test_inspection_log_follows_the_nine_agents_and_the_actual_score(caplog, monkeypatch, show_text):
+    monkeypatch.setattr(p.inspection, "SHOW_TEXT", show_text)
+    caplog.set_level("INFO", logger="pipeline6")
+    result = p.run_pipeline6("", "", STUDENT, student_id="case", exam_id="log", paper=copy.deepcopy(PAPER))
+    text = caplog.text
+    assert "Could not format" not in text and "Could not build evaluation report" not in text
+    for n in range(1, 10):
+        assert f"[Agent {n} |" in text
+    assert "attempt any 2 of 3" in text
+    assert "Q.5.b.i | COUNTED" in text and "Q.5.c | EXCLUDED" in text
+    assert "Q.7 | EXCLUDED" in text and "Q.7.or | COUNTED" in text
+    assert "whole sheet threshold 50%" in text
+    summary = result.summary
+    assert f"FINAL | {summary.obtainedMarks:g}/{summary.totalMarks:g}" in text
+    assert f"score {summary.obtainedMarks:.1f}/{summary.totalMarks:.1f}" in text
+    assert "Q.5.c: student answer NOT FOUND" not in text
+    assert ("Model answer | Ribosome" in text) == show_text
+    assert ("Student answer | Ribosome" in text) == show_text
+    assert ("Define a cell" in text) == show_text
+    if not show_text:
+        assert "Ribosome" not in text and "chlorophyll" not in text
+
+
+def test_log_formatter_cannot_break_evaluation(monkeypatch, caplog):
+    def broken(*args):
+        raise ValueError("broken log formatter")
+    monkeypatch.setattr(p.inspection, "_lines", broken)
+    caplog.set_level("INFO", logger="pipeline6")
+    result = p.run_pipeline6("", "", STUDENT, student_id="case", exam_id="log", paper=copy.deepcopy(PAPER))
+    assert result.status == "success"
+    assert "Could not format exam_cache_loader log" in caplog.text
+
+
 def test_structured_paper_typed_keys():
     r = p.run_pipeline6("", "", STUDENT, student_id="s1", exam_id="e1", paper=copy.deepcopy(PAPER))
     q = by_id(r)
