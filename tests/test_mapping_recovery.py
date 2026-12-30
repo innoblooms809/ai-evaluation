@@ -35,6 +35,125 @@ def placed(text, paper=None):
     return {b.detected_q_id: b.raw_text for b in blocks if b.detected_q_id}, info
 
 
+def test_explicit_labels_one_through_fifty_and_out_of_order():
+    paper = ps.parse_paper({"questions": [dict(part("Explain"), number=i) for i in range(1, 51)]})
+    text = "\n".join(f"q{i} response {i}" for i in reversed(range(1, 51)))
+    assert placed(text, paper)[0] == {f"Q.{i}": f"response {i}" for i in range(1, 51)}
+
+
+@pytest.mark.parametrize("style,first,second", [("roman", "i", "ii"), ("numeric", "1", "2")])
+def test_compact_labels_respect_each_paper(style, first, second):
+    paper = ps.parse_paper({"questions": [
+        dict(group(part("East"), part("West"), numbering=style), number=1),
+        dict(group(group(part("Maps"), part("Scale")), group(part("Key"), part("Compass")),
+                   numbering=style), number=7), dict(part("Conclusion"), number=50)]})
+    sheet = "q1i East\nQ7ia: Map\nQ.7IIB) North\nQ50 End"
+    expected = {f"Q.1.{first}": "East", f"Q.7.{first}.a": "Map",
+                f"Q.7.{second}.b": "North", "Q.50": "End"}
+    assert placed(sheet, paper)[0] == expected
+    assert [b.detected_q_id for b in p._generate_ocr_blocks(sheet, set(expected))] == list(expected)
+    assert placed("Q7(i)(a) Map", paper)[0] == {f"Q.7.{first}.a": "Map"}
+
+
+def test_ambiguous_compact_label_is_not_forced():
+    paper = ps.parse_paper({"questions": [
+        dict(group(group(part("Step"), numbering="roman"), part("Proof"), numbering="roman"), number=7)]})
+    answers, info = placed("Q7ii response", paper)
+    assert not answers
+    assert info["label_conflicts"] == {"Q.7.i.i": "Q7ii", "Q.7.ii": "Q7ii"}
+    assert placed("Q7(ii) proof", paper)[0] == {"Q.7.ii": "proof"}
+    assert placed("Q7(i)(i) step", paper)[0] == {"Q.7.i.i": "step"}
+
+
+def test_reactions_and_physics_variables_remain_working():
+    text = "Q3 (2) Calculation\nQ1 = 3 C\nQ1Q2/r\nA → ?\nB → ?\nX " + r"$\rightarrow$ Y"
+    answer = placed(text)[0]["Q.3.2"]
+    for term in ("Q1 = 3 C", "Q1Q2/r", "A → ?", "B → ?", r"$\rightarrow$"):
+        assert term in answer
+
+
+def test_ruled_form_split_letters_and_bracketed_options():
+    choice = dict(part("Choose"), type="mcq", options=["Red", "Blue", "Green", "Grey"],
+                  answer={"correctOption": 1})
+    paper = ps.parse_paper({"questions": [
+        dict(group(group(choice, choice, numbering="numeric"), part("Language"), part("Number"),
+                   numbering="upper"), number=1)]})
+    answers, _ = placed("Q. No.\nQ.1A\n1\n→ ?\nd]\n2\n→ ?\nb] blve\nB\n→ ?\nमराठी\nC\n→ ?\n42", paper)
+    assert answers == {"Q.1.a.1": "d]", "Q.1.a.2": "b] blve", "Q.1.b": "मराठी", "Q.1.c": "42"}
+    first, second = ps.leaves(paper)[:2]
+    assert ps.grade_objective(first, "d]").score == 0
+    assert ps.grade_objective(second, "b] blve").score == 1
+    assert ps.read_option_choice(first, "① [b]") == 1
+    assert ps.read_option_choice(first, "a] b]") is None
+    assert ps.read_option_choice(first, "rate = k[A]") is None
+
+
+def test_missing_numeric_parent_requires_two_independent_matches(monkeypatch):
+    paper = ps.parse_paper({"questions": [
+        dict(part("Describe the poem"), number=1),
+        dict(group(group(part("Define coastal plains"), part("Name examples"), part("Explain")),
+                   part("Discuss rainfall patterns"), numbering="numeric"), number=9)]})
+    sheet = ("--- Page 3 ---\nQ. No.\n--- Page 4 ---\n1)\nCoastal plain definition\n"
+             "① Coast one\n② Coast two\n2)\nSeasonal rainfall varies")
+    answers, info = placed(sheet, paper)
+    assert "Coastal" in answers["Q.9.1.a"] and "①" in answers["Q.9.1.b"]
+    assert "Q.9.1.c" not in answers
+    assert info["placed"]["Q.9.2"]["recovered_heading"]
+    # One match only: the label reader leaves both out. The mapper finds them, and asks the teacher to check
+    # the one that no word of the paper points to.
+    one = sheet.replace("rainfall", "temperatures")
+    answers, info = placed(one, paper)
+    assert "Coastal" in answers["Q.9.1.a"] and "Q.1" not in answers
+    assert "temperatures" in answers["Q.9.2"] and info["placed"]["Q.9.2"]["recovered_heading"]
+    monkeypatch.setattr(p, "ANSWER_MAPPER", "labels")
+    assert "Q.9.1.a" not in placed(one, paper)[0]
+
+
+def test_inner_lists_do_not_steal_next_question():
+    paper = ps.parse_paper({"questions": [
+        dict(group(group(part("Rain"), part("Tides"), part("Wind"), numbering="numeric"),
+                   group(part("Ponds"), numbering="numeric"), numbering="upper"), number=2),
+        dict(part("Final"), number=3)]})
+    answers, _ = placed("Q2A\n1. 1) i) Rain\n2. ii) Cloud\n3. iii) Mist\n2) i) Tide\n"
+                        "1. ii) Moon\n2. iii) Sun\n3) i) Wind\nB) 1) Ponds\nQ3 Final", paper)
+    assert "Mist" in answers["Q.2.a.1"] and "Sun" in answers["Q.2.a.2"]
+    assert "Wind" in answers["Q.2.a.3"] and answers["Q.3"] == "Final"
+    answers, _ = placed("Q.3 (2) Process\n1. ① First point\n2. ② Second point\n3. ③ Third point\nQ4 (2)(b) Other")
+    assert "Third point" in answers["Q.3.2"] and "Other" in answers["Q.4.2.b"]
+
+
+def test_repeated_sibling_needs_three_unique_matches():
+    paper = ps.parse_paper({"questions": [
+        dict(group(part("Winter storms"), part("Coastal winds"), part("Summer showers")), number=7)]})
+    text = ("Q7a Summer showers last several days.\nb) Winter storms cause trouble.\n"
+            "b Coastal winds shape the dunes.")
+    answers, info = placed(text, paper)
+    assert answers["Q.7.a"].startswith("Winter") and answers["Q.7.c"].startswith("Summer")
+    assert answers["Q.7.b"].startswith("Coastal") and info["placed"]["Q.7.a"]["recovered_heading"]
+    assert "Q.7.c" not in placed(text.replace("Summer showers", "The rains"), paper)[0]
+
+
+def test_out_of_range_guide_needs_a_clear_change_of_topic():
+    paper = ps.parse_paper({"questions": [
+        dict(group(part("River erosion"), part("Polar ocean currents"), numbering="numeric"), number=1)]})
+    sheet = "Q1 (1) River erosion shapes the valley\n8)\n→ Polar ocean currents transport heat."
+    answers, info = placed(sheet, paper)
+    assert "ocean" not in answers["Q.1.1"] and "ocean" in answers["Q.1.2"]
+    assert info["placed"]["Q.1.2"]["recovered_heading"]
+    assert "Q.1.2" not in placed(sheet.replace("Polar ocean currents", "Rivers"), paper)[0]
+
+
+def test_separate_chart_requires_a_unique_chart_question():
+    chart = dict(part("Complete the chart"), type="diagram")
+    def paper(last):
+        return ps.parse_paper({"questions": [
+            dict(group(part("Glacial erosion"), chart, last, numbering="numeric"), number=4)]})
+    sheet = "--- Page 1 ---\nQ4 (1) Glacial erosion\n--- Page 2 ---\n1)\ngraph TD\nA --> B"
+    answers, _ = placed(sheet, paper(part("Draw a triangle")))
+    assert "graph TD" in answers["Q.4.2"] and "graph" not in answers["Q.4.1"]
+    assert "Q.4.2" not in placed(sheet, paper(chart))[0]
+
+
 def test_list_items_stay_in_the_answer_and_upper_section_starts():
     answers, _ = placed("Q) 2) A)\n1) i) Low oxygen\nii) Seeds\niii) Muscles\n"
                         "2) i) Tentacles\nii) Toxin\nB) 1) i) Save water\nii) Fix leaks\n"
@@ -178,6 +297,64 @@ def test_competing_pages_require_review(monkeypatch):
     assert set(called) == {"2", "3", "4"}
     assert result[0]["Q.6"] == ""
     assert result[2]["Q.5"]["unresolved"]
+
+
+def test_empty_table_detection_preserves_even_single_numeric_cells():
+    grid = "<table><tr><td>Q. No.</td>" + "<td></td>"*40 + "&lt;td</tr></table>"
+    data = "--- Page 2 ---\n" + grid + "\n--- Page 3 ---\n" + grid.replace("<td></td>", "<td>0</td>", 1)
+    assert p._empty_table_pages(data) == {2}
+
+
+def test_four_page_gap_prioritizes_lost_tables_and_out_of_order_siblings(monkeypatch):
+    ids = ["Q.1", "Q.2.a", "Q.3", "Q.7.i.a", "Q.7.i.b", "Q.7.i.c", "Q.7.i.d"]
+    qs = [p.ExtractedQuestion(question_id=k, question_text="Classify the item " + k,
+                              question_type=p.QuestionType.SHORT_ANSWER) for k in ids]
+    pages = {"Q.1": 1, "Q.3": 6, "Q.7.i.b": 8, "Q.7.i.c": 8}
+    aligned = {k: "original " + k for k in pages}
+    signals, called = {}, []
+    def ask(purpose, prompt, **kwargs):
+        pg = kwargs["image_paths"][0]
+        called.append(pg)
+        if pg == "7":
+            assert "Q.7.i.a" in prompt and "Q.7.i.d" in prompt
+            return json.dumps({"answers": [{"question_id": "Q7id", "answer_text": "weathering", "confidence": .92}]})
+        return '{"answers":[]}'
+    monkeypatch.setattr(p, "ask_model", ask)
+    p._recover_missing_pages(qs, [str(i) for i in range(1, 9)],
+                             "\n".join(f"--- Page {i} ---" for i in range(1, 9)),
+                             aligned, {}, signals, pages, damaged_pages={3, 4, 7})
+    assert set(called) == {"3", "4", "7", "5"} and len(called) == 4
+    assert "Q.2.a" not in aligned and signals["Q.2.a"]["checked_pages"] == [3, 4, 5]
+    assert aligned["Q.7.i.d"] == "weathering" and pages["Q.7.i.d"] == 7
+    assert p._normalize_question_ref("Q7ii", ["Q.7.i.i", "Q.7.ii"]) is None
+
+
+def test_unlocated_diagram_never_uses_an_unrelated_list_number():
+    qid = "Q.3.8"
+    rubric = p.RubricAllocation(qid, 3, 0, 3)
+    question = p.ExtractedQuestion(question_id=qid, question_text="Draw a triangle.", max_marks=3,
+                                   question_type=p.QuestionType.SHORT_ANSWER)
+    state = dict(questions=[question], rubric_allocations={qid: rubric},
+                 student_page_images=["one", "two", "three", "four"],
+                 clean_student="--- Page 1 ---\n3. Another answer\n--- Page 3 ---\n![triangle](img)")
+    ev = p.evidence_selector_node(state)["evidence_packets"][0]
+    assert not ev.student_page_images
+    state.update(aligned_texts={qid: "![triangle](img)"}, page_map={qid: 3})
+    ev = p.evidence_selector_node(state)["evidence_packets"][0]
+    assert ev.student_page_images == ["three"]
+    ev.student_answer = ""
+    agg = p.aggregate_marks(ev, p.TextEvalResult(), p.VisualEvalResult(score=2, max_marks=3, reference="key"))
+    assert agg.status == "Partial" and agg.final_score == 2
+    assert not p._question_problems(ev, agg, {})
+
+
+def test_unreadable_choice_is_not_a_model_json_error():
+    ev = p.EvidencePacket("Q.1", "Choose", p.QuestionType.SHORT_ANSWER, "B", "a] b]",
+                          p.RubricAllocation("Q.1", 1, 1, 0))
+    agg = p.aggregate_marks(ev, p.TextEvalResult(method="rule_mcq", parse_confidence=0),
+                            p.VisualEvalResult(skipped=True))
+    problems = " ".join(p._question_problems(ev, agg, {}))
+    assert "option" in problems and "JSON" not in problems
 
 
 def test_one_missing_answer_rechecks_nearby_images_only(monkeypatch):

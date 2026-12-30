@@ -138,6 +138,9 @@ WHOLE_SHEET_MAX_PAGES=40
 # LANGSMITH_API_KEY=
 # LANGSMITH_AGENT_ID=
 # LANGSMITH_AGENT_ENVIRONMENT=
+# Answer mapping (see "How answers are matched to questions")
+# ANSWER_MAPPER=whole
+# MAPPER_USE_ANSWER_KEY=true
 OCR_SERVER_URL=http://localhost:8000/ocrOutput
 # Optional remote endpoint. Only connection failures trigger fallback.
 OCR_FALLBACK_URL=
@@ -161,6 +164,28 @@ python -m uvicorn pipeline6:app --host 0.0.0.0 --port 8006
 - CPU uses float32. GPU defaults to float32. Changing precision can affect marks.
 - `GET /health` shows `cuda` (the device in use) and `device_setting`.
 - The OCR server has the same switch, `OCR_DEVICE` (AI-OCR README).
+
+### How answers are matched to questions
+
+`answer_mapper.py` decides which question every line of a sheet answers. It looks at the whole sheet at
+once and weighs three things together: the label the student wrote, the order of the paper, and the
+words of the line. One misread label or one lost page no longer sends the rest of the sheet to the
+wrong questions. `student_labels.py` first turns the many ways of writing a label ("Q. No. 2 (B) 3)",
+"2.B.3", "[B] [3]", "B - 3 -", "प्रश्न 2 (ब)") into one.
+
+- A label counts more than a likeness. A wrong answer stays under the label the student gave it, also when
+  it looks like the model answer of another question. Only the words of the question paper can overrule a
+  label. The model answer helps to find an answer only where the label is missing or could mean several
+  parts. It gives no marks here.
+- Every placement that another question could claim almost as well, or that only the model answer
+  decided, gets a note for the teacher.
+- Both files are pure Python. A sheet takes about three seconds.
+
+| Setting | Meaning |
+|---------|---------|
+| `ANSWER_MAPPER=whole` (default) | the mapper described above |
+| `ANSWER_MAPPER=labels` | the older reader, which only follows the written labels |
+| `MAPPER_USE_ANSWER_KEY=false` | never look at the model answers, not even to find an answer |
 
 ### Inspect one evaluation
 

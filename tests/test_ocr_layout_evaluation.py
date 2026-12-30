@@ -43,10 +43,10 @@ def drawing_block(box=(150, 300, 650, 600), description=DESCRIPTION):
     return {"kind": "drawing", "label": "Diagram", "bbox": list(box), "text": "", "description": description}
 
 
-def ocr_response(*pages, truncated=()):
+def ocr_response(*pages, truncated=(), unread=()):
     return {"schema_version": "viaexam.ocr/v1", "status": "success", "total_pages": len(pages),
             "combined_markdown": "(the markdown, not used when the layout is there)",
-            "pages": [{"page": i + 1, "markdown": "", "blank": False, "truncated": i + 1 in truncated,
+            "pages": [{"page": i + 1, "markdown": "", "blank": False, "truncated": i + 1 in truncated, "unread": i + 1 in unread,
                        "width": 1000, "height": 1400, "blocks": blocks} for i, blocks in enumerate(pages)]}
 
 
@@ -291,6 +291,18 @@ def test_a_page_the_ocr_could_not_finish_is_named(tmp_path):
                for r in q["Q.2"].reviewReasons)
     assert any("could not read page 2 to the end: this answer may be in the part it missed" in r
                for r in q["Q.3"].reviewReasons)
+    assert not any("could not read page" in r for r in q["Q.1"].reviewReasons)
+
+
+def test_a_page_the_ocr_could_not_read_is_looked_at_again_and_named(tmp_path, monkeypatch):
+    """The OCR server marks a page with writing it could not read: the label alone came from this one. An answer
+    that may be on it is looked for on the picture, and is not simply called unanswered."""
+    sheet = ocr_response([text_block("Q1) The final image is at infinity.")], [text_block("Q2)")], unread=(2,))
+    seen, mapping = {}, p.hybrid_answer_mapping
+    monkeypatch.setattr(p, "hybrid_answer_mapping", lambda *a, **more: seen.update(more) or mapping(*a, **more))
+    _, q = run(sheet, [page_image(tmp_path), page_image(tmp_path, "p2", boxes=())])
+    assert seen["damaged_pages"] == {2}
+    assert any("could not read page 2 to the end: this answer may be in the part it missed" in r for r in q["Q.3"].reviewReasons)
     assert not any("could not read page" in r for r in q["Q.1"].reviewReasons)
 
 

@@ -84,6 +84,7 @@ class OcrPage:
     blank: bool = False
     truncated: bool = False
     confidence: float = 1.0
+    unread: bool = False               # it has writing the OCR could not read, also not when it read it again
 
 
 @dataclass
@@ -97,7 +98,12 @@ class OcrDocument:
 
     @property
     def truncated_pages(self) -> List[int]:
-        return [p.page for p in self.pages if p.truncated]
+        """The pages not read to the end, or not read at all."""
+        return [p.page for p in self.pages if p.truncated or p.unread]
+
+    @property
+    def unread_pages(self) -> List[int]:
+        return [p.page for p in self.pages if p.unread]
 
 
 def _norm(text: str) -> str:
@@ -133,7 +139,8 @@ def parse(obj: Any) -> Optional[OcrDocument]:
             confidence = float(raw.get("confidence", 1.0))
         except (TypeError, ValueError):
             confidence = 1.0
-        page = OcrPage(number, blocks, bool(raw.get("blank")), bool(raw.get("truncated")), confidence)
+        page = OcrPage(number, blocks, bool(raw.get("blank")), bool(raw.get("truncated")), confidence,
+                       bool(raw.get("unread")))
         pages.append(page)
         count = 0
         for b in blocks:
