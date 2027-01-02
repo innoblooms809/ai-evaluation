@@ -74,6 +74,10 @@ PURPOSES: Dict[str, str] = {
 }
 
 
+# The error of a model call that ended because its evaluation was stopped: not a failure.
+STOPPED = "stopped"
+
+
 def purpose_label(purpose: str) -> str:
     return PURPOSES.get(purpose, purpose)
 
@@ -152,7 +156,7 @@ class RunRecord:
     """One evaluation (kind "evaluation") or one /preprocess-exam (kind "preprocess")."""
     run_id: str
     kind: str = "evaluation"
-    status: str = "running"              # running / ok / failed
+    status: str = "running"              # running / ok / failed / canceled (stopped)
     started_at: float = 0.0
     ended_at: Optional[float] = None
     meta: Dict[str, Any] = dataclasses.field(default_factory=dict)
@@ -596,7 +600,7 @@ def aggregate(calls: List[CallRecord]) -> Dict[str, Any]:
     out = sum(c.output_tokens for c in calls)
     return {
         "calls": len(calls),
-        "failed": sum(1 for c in calls if not c.ok),
+        "failed": sum(1 for c in calls if not c.ok and c.error != STOPPED),
         "retries": sum(n - 1 for n in seen_keys.values()),
         "images": sum(c.images for c in calls),
         "input_tokens": inp,

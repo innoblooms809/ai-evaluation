@@ -88,6 +88,7 @@ GOES_ON = 2.0              # a label that goes on with the count running at its 
                            # that began part (b), "iii)" in the answer that has the "i)" and "ii)" of its list
 FOLLOW_UP = 0.4            # "Name examples": the words of the part before count this much for it
 
+_ONE_CHOICE = {"mcq", "assertion_reason", "true_false"}        # answered with one choice: no list of points
 _START = -1                # before the first answer: cover, instructions, printed fields
 _NEVER = -1e6
 
@@ -400,7 +401,7 @@ def _cells(line: str) -> List[str]:
 def _box_name(cell: str) -> str:
     """Which name of the box is printed here ("" when it is none)."""
     m = _BOX_RE.match(cell) if len(cell) <= 90 else None
-    if not m or not (m.lastgroup == "after" and re.match(r"\s*(?:$|[:.\-–=/(]|\d|[ऀ-ॿ])", m["after"]) or "'" in cell[:12]):
+    if not m or not (m.lastgroup == "after" and re.match(r"\s*(?:$|[:.\-–=/()]|\d|[ऀ-ॿ])", m["after"]) or "'" in cell[:12]):
         return ""
     return next(name for name, found in m.groupdict().items() if found and name != "after")
 
@@ -440,10 +441,17 @@ def _without_boxes(text: str) -> str:
     text = _LATEX_GUIDE_RE.sub("→ ?", re.sub(r"</tr>\s*(?=<tr\b)", "</tr>\n", text, flags=re.I))
     lines, out = text.split("\n"), []
     starts = [0] + [i for i, line in enumerate(lines) if i and _PAGE_START_RE.fullmatch(line)]
+    first = True
     for start, end in zip(starts, starts[1:] + [len(lines)]):
         marker = 1 if _PAGE_START_RE.fullmatch(lines[start]) else 0
+        page = lines[start + marker:end]
+        if first and end < len(lines) and any(line.strip() for line in page):
+            # The cover first, by all its words: without its box too few of them are left.
+            first, read = False, ps.clean_ocr_markdown("\n".join(page)).split("\n")
+            answers = ps.without_cover(read)
+            page = answers if len(answers) < len(read) else page
         out += lines[start:start + marker]
-        out += _without_box(lines[start + marker:end])
+        out += _without_box(page)
     return "\n".join(out)
 
 
@@ -952,35 +960,39 @@ def _next_part(units: Sequence[_Unit], path: Sequence[int], read: Sequence[_Read
 def _run_on(units: Sequence[_Unit], path: Sequence[int], read: Sequence[_Read], after: Sequence[int], paper: _Paper) -> bool:
     """One count that goes on over the parts: "6)", "7)" after "A) 1) … 5)" are B and C, and "1. … 2. … 3."
     under "B." can be B, C and D. Notes the part such a number can stand for, and the step to it; True when
-    there is one."""
+    there is one. Roman numerals only from one choice question to the next ("ii) (b) Metaphase", "iii) (a) …",
+    every one read one too high): elsewhere "i) … ii) …" are mostly the points of one answer."""
     parts, found = paper.parts, False
-    first: Dict[int, Tuple[int, int]] = {}                          # unit → (value, place) of the count's first number
-    last, before = 0, -1                                            # the number before this one, and its unit
-    for t, u in enumerate(units):
-        # Its last number, also with an option after it: "3) c".
-        k = next((k for k in range(len(u.labels) - 1, -1, -1) if u.labels[k].kind == "num"), -1)
-        if k < 0:
-            continue
-        value, goes_on = u.labels[k].value, before if k == 0 or after[t] >= 0 else -1
-        goes_on = goes_on if goes_on >= 0 and value == last + 1 else -1
-        last, before = value, t
-        if u.labels[0].kind == "q" and goes_on < 0:
-            continue
-        if goes_on not in first:
-            own = t                                                 # "1)" alone: its answer is on the next line
-            while own + 1 < len(units) and not units[own].text[units[own].body:] and not units[own + 1].labels:
-                own += 1
-            here = [path[own]] if path[own] != len(parts) else read[own].leave
-            if len(here) == 1 and here[0] >= 0:
-                first[t] = value, here[0]
-            continue
-        began, place = first[t] = first[goes_on]
-        s = place + value - began
-        if s < len(parts) and parts[s].path[0] == parts[place].path[0]:
-            u.step = s - 1, s
-            if u.names[s].support < LABEL_LOOKALIKE:
-                u.names[s] = _Name(LABEL_LOOKALIKE, k + 1)
-                found = True
+    for kind in ("num", "roman"):
+        first: Dict[int, Tuple[int, int]] = {}                      # unit → (value, place) of the count's first number
+        last, before = 0, -1                                        # the number before this one, and its unit
+        for t, u in enumerate(units):
+            # Its last number, also with an option after it: "3) c".
+            k = next((k for k in range(len(u.labels) - 1, -1, -1) if u.labels[k].kind == kind), -1)
+            if k < 0:
+                continue
+            value, goes_on = u.labels[k].value, before if k == 0 or after[t] >= 0 else -1
+            goes_on = goes_on if goes_on >= 0 and value == last + 1 else -1
+            last, before = value, t
+            if u.labels[0].kind == "q" and goes_on < 0:
+                continue
+            if goes_on not in first:
+                own = t                                             # "1)" alone: its answer is on the next line
+                while own + 1 < len(units) and not units[own].text[units[own].body:] and not units[own + 1].labels:
+                    own += 1
+                here = [path[own]] if path[own] != len(parts) else read[own].leave
+                if len(here) == 1 and here[0] >= 0 and (kind == "num" or parts[here[0]].node.type in ps.OBJECTIVE_TYPES):
+                    first[t] = value, here[0]
+                continue
+            began, place = first[t] = first[goes_on]
+            s = place + value - began
+            if s < len(parts) and parts[s].path[0] == parts[place].path[0]:
+                if kind == "roman" and (parts[s].path[:-1] != parts[place].path[:-1] or parts[s].node.type not in ps.OBJECTIVE_TYPES):
+                    continue
+                u.step = s - 1, s
+                if u.names[s].support < LABEL_LOOKALIKE:
+                    u.names[s] = _Name(LABEL_LOOKALIKE, k + 1)
+                    found = True
     return found
 
 
@@ -1125,6 +1137,8 @@ def _decode(units: List[_Unit], paper: _Paper, read: Sequence[_Read], blocked: s
         """Unit t still in part a, with a list of `kind` running: (score, the list running after it)."""
         if not style[t]:
             return stays[t][a], kind
+        if parts[a].node.type in _ONE_CHOICE:
+            return stays[t][a], 0          # "(b)", then "(c)": the options of two parts, not a list in one answer
         if listed[t] and (kind == listed[t] or not kind and first[t] == after[t] and 0 < units[after[t]].names[a].support < LABEL_CASE):
             return GOES_ON, style[t]
         # A label that goes on with a count from before this answer begins no list in it.

@@ -433,7 +433,7 @@ def build_rows(runs: List[Dict[str, Any]], docs: List[Dict[str, Any]], now: Opti
 def _overall(statuses: List[str]) -> str:
     if "running" in statuses:
         return "running"
-    for bad in ("failed", "interrupted"):
+    for bad in ("failed", "interrupted", "canceled"):
         if bad in statuses:
             return bad
     return "ok" if statuses else "unknown"

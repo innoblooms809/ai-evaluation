@@ -22,6 +22,7 @@ from tests.test_pipeline_structured import fake_generate  # noqa: E402
 def fake_model(monkeypatch):
     monkeypatch.setattr(p, "get_vl_model", lambda: (None, None))
     monkeypatch.setattr(p, "generate_with_vl", fake_generate)
+    monkeypatch.setattr(p, "MARK_BY", "whole")      # this fake gives marks, not verdicts (test_marking_by_pieces.py)
     monkeypatch.setattr(p, "INTERNAL_API_TOKEN", "")
 
 

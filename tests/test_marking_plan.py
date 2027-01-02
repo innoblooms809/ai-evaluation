@@ -14,6 +14,35 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import marking_plan as mp  # noqa: E402
 
 
+@pytest.mark.parametrize("question, count", [
+    ("What is weathering? Name its two types.", 2), ("What are the three states of matter?", 3), ("Which are the two houses of the parliament?", 2),
+    ("State the two laws of reflection.", 2), ("ما هي دورة الماء؟ اذكر مرحلتين.", 2), ("اذكر فائدتين للماء.", 2),
+    ("Why do two magnets attract?", 1), ("What are magnets?", 1), ("اكتب البروتين الموجود في الحليب.", 1),
+])
+def test_how_many_things_are_asked(question, count):
+    assert mp.question_asks(question)[-1].count == count
+
+
+def test_the_same_thing_asked_twice_is_one_ask():
+    (ask,) = mp.question_asks("Explain how a dam is useful. Give any three uses.")
+    assert ask.count == 3
+    assert [a.count for a in mp.question_asks("How does a magnet work? Give any two uses.")] == [1, 2]
+
+
+def test_a_difference_has_no_list_of_names():
+    """The example crops in the last cell are no answer by themselves."""
+    key = "Rabi | Kharif | sown in winter | sown in the rains | Example: wheat, gram | Example: rice, maize"
+    (line,) = mp.question_plan(2, "short_answer", "Distinguish between rabi crops and kharif crops.", model_answer=key)
+    assert line.pairs and not line.names
+
+
+def test_the_list_behind_a_heading_of_a_model_answer():
+    key = "Weathering is the breaking down of rocks by heat, water or living things. Types: physical weathering, chemical weathering."
+    assert mp.key_list(key) == ("Weathering is the breaking down of rocks by heat, water or living things", ["physical weathering", "chemical weathering"])
+    assert mp.listed_names("هي حركة الماء. المراحل: التبخر والتكاثف، الهطول") == ["التبخر", "التكاثف", "الهطول"]
+    assert mp.listed_names("Iron, copper and gold") == ["Iron", "copper", "gold"]
+
+
 def crit(scheme, total, keywords=()):
     criteria, warnings, unread = mp.read_scheme(scheme, total, keywords)
     return ([(c.kind, c.label, c.marks) for c in criteria] if criteria else None), warnings, unread
@@ -139,6 +168,93 @@ def test_teacher_scheme_wins_over_the_default():
     assert plan.source == "teacher" and (plan.diagram_marks, plan.text_marks) == (2.0, 3.0)
 
 
+def test_marks_for_each_of_a_counted_number():
+    (c,), _, _ = mp.read_scheme("½ for each of the six blanks, including other right examples. Rice, wheat, give marks.", 3)
+    assert (c.kind, c.label, c.marks, c.pick, c.per) == ("point", "Blanks", 3.0, 6, 0.5)
+    (c,), _, _ = mp.read_scheme("½ mark for each of the four empty boxes in the table", 2)
+    assert (c.label, c.marks, c.pick, c.per) == ("Empty boxes in the table", 2.0, 4, 0.5)
+    # "1 for X and 1 per Y" are two rules; "1 mark each for name and function" is one.
+    both, _, _ = mp.read_scheme("1 for a clear outline of the leaf and 1 per correctly placed label.", 3)
+    assert [(c.label, c.marks, c.pick) for c in both] == [("Clear outline of the leaf", 1.0, 0), ("Correctly placed label", 2.0, 2)]
+    (c,), _, _ = mp.read_scheme("1 mark each for name and function", 2)
+    assert (c.marks, c.pick, c.per) == (2, 2, 1.0)
+    # On a part that only asks for a drawing both are about the drawing.
+    plan = mp.build_plan(3, "diagram", "Sketch and label.", scheme="1 for a clear outline of the leaf and 1 per correctly placed label.")
+    assert (plan.diagram_marks, plan.text_marks) == (3.0, 0.0)
+
+
+# ── One line of the plan for each thing the question asks ────────────────────
+
+def lines(question, total, qtype="short_answer", **kw):
+    criteria = mp.question_plan(total, qtype, question, **kw)
+    return [(c.marks, c.pick, c.per) for c in criteria] if criteria else None
+
+
+@pytest.mark.parametrize("question,total,plan", [
+    ("What is soil erosion? Write any four ways to stop soil erosion.", 3, [(1.0, 0, 0), (2.0, 4, 0.5)]),
+    ("What is meant by friction? Write any two uses of friction.", 3, [(1.0, 0, 0), (2.0, 2, 1.0)]),
+    ("Define a catalyst and give any two examples.", 2, [(1.0, 0, 0), (1.0, 2, 0.5)]),
+    ("Write the names of any two rivers of the Deccan.", 1, [(1.0, 2, 0.5)]),
+    ("State the difference between weather and climate.", 2, [(2.0, 2, 1.0)]),
+    ("Which metals are liquid? Why are they kept in closed bottles?", 3, [(1.5, 0, 0), (1.5, 0, 0)]),
+    ("I have six legs. I make honey. Who am I? What class do I belong to?", 1, [(0.5, 0, 0), (0.5, 0, 0)]),
+    ("State two similarities and two differences between a lake and a pond.", 4, [(2.0, 2, 1.0), (2.0, 2, 1.0)]),
+    ("State Hooke's law and write its formula. (1+2)", 3, [(1.0, 0, 0), (2.0, 0, 0)]),
+    ("Define diffusion. Explain how it takes place in gases.", 5, [(1.0, 0, 0), (4.0, 0, 0)]),
+    ("घर्षण क्या है? इसके कोई चार उपयोग लिखिए।", 3, [(1.0, 0, 0), (2.0, 4, 0.5)]),
+    ("عرف الاحتكاك واذكر مثالين عليه.", 2, [(1.0, 0, 0), (1.0, 2, 0.5)]),
+    # The second sentence only says how many reasons / effects the first one asks for.
+    ("Why did the strike fail? Give any three reasons.", 3, [(3.0, 3, 1.0)]),
+    ("What are the effects of a drought? Write any four.", 2, [(2.0, 4, 0.5)]),
+    ("हड़ताल क्यों असफल हुई? कोई तीन कारण लिखिए।", 3, [(3.0, 3, 1.0)]),
+    ("لماذا فشل الإضراب؟ اذكر ثلاثة أسباب.", 3, [(3.0, 3, 1.0)]),
+    ("Which gas do plants take in? Give two reasons.", 3, [(1.0, 0, 0), (2.0, 2, 1.0)]),
+])
+def test_a_line_for_each_thing_asked(question, total, plan):
+    assert lines(question, total) == plan
+
+
+@pytest.mark.parametrize("question,total,qtype", [
+    ("Explain the water cycle.", 2, "short_answer"),                          # one thing
+    ("Give scientific reasons. Ice floats on water.", 2, "short_answer"),
+    ("Why do two magnets attract each other?", 2, "short_answer"),            # "two" is not what is asked
+    ("Explain with two examples how levers help us.", 3, "short_answer"),
+    ("Write a letter to the mayor and explain why the road is not safe.", 5, "long_answer"),   # one piece of writing
+    ("Explain the tides. OR Describe the seasons.", 3, "short_answer"),        # one side is answered
+    ("Explain any two of the following laws.", 4, "short_answer"),
+    ("Answer any two questions.", 2, "short_answer"),
+    ("Calculate the speed and find the time taken.", 3, "numerical"),
+    ("Who built the fort, and when was it built, and why?", 0.5, "very_short_answer"),         # too few marks to share
+])
+def test_one_line_when_nothing_can_be_split(question, total, qtype):
+    assert lines(question, total, qtype) is None
+    assert [c.kind for c in mp.default_plan(total, qtype, question).criteria] == ["overall"]
+
+
+def test_an_instruction_over_several_parts():
+    over = "Name the state of each city and write one fact about it."
+    assert lines(over, 1, of_group=True) == [(0.5, 0, 0), (0.5, 0, 0)]
+    assert lines("Write short notes on any three.", 3, of_group=True) is None      # a choice of parts
+    assert lines("Give any two uses of each.", 2, of_group=True) == [(2.0, 2, 1.0)]
+
+
+def test_the_lines_add_up_and_the_teacher_still_decides():
+    for total in (1, 2, 3, 4, 5, 6, 8, 10):
+        for question in ("What is a fossil? Write any four uses of fossils.", "Define heat and give any three examples.",
+                         "What is a dam? Why is it built? Who pays for it?", "State any five rules and two limits."):
+            criteria = mp.question_plan(total, "short_answer", question)
+            if criteria:
+                assert abs(sum(c.marks for c in criteria) - total) < 0.01
+                assert all(abs(c.marks * 2 - round(c.marks * 2)) < 1e-6 and c.marks > 0 for c in criteria)
+    plan = mp.build_plan(3, "short_answer", "What is a fossil? Write any two uses.", scheme="Meaning 2, uses 1")
+    assert plan.source == "teacher" and [c.marks for c in plan.criteria] == [2.0, 1.0]
+
+
+def test_symbols_to_identify_are_read_not_drawn():
+    plan = mp.default_plan(2, "diagram", "Identify the following symbols and state their meaning.")
+    assert (plan.diagram_marks, plan.text_marks) == (0.0, 2.0) and [c.marks for c in plan.criteria] == [1.0, 1.0]
+
+
 # ── Rounding and keywords ────────────────────────────────────────────────────
 
 def test_rounding_and_splitting():
@@ -157,3 +273,68 @@ def test_keyword_matching():
     c = mp.Criterion("C1", "keyword", "Any 2 key terms", 1.0, ["xylem", "phloem", "cambium"], pick=2, per=0.5)
     assert mp.keyword_award(c, "xylem and phloem carry water and food")[0] == 1.0
     assert mp.keyword_award(c, "only xylem")[0] == 0.5
+
+
+@pytest.mark.parametrize("question, exact", [
+    ("Change the voice: She sings a song.", True), ("Rewrite the sentence in the past tense.", True), ("Correct the following sentence: He have a cow.", True),
+    ("Change into indirect speech.", True), ("Use the correct form of the verb.", True), ("वाच्य बदलिए।", True), ("वाक्य शुद्ध कीजिए।", True), ("أعرب الجملة", True),
+    ("What happens when two gases combine?", False), ("Is the plane mirror used in cars? Give reasons.", False), ("What is an active volcano?", False),
+    ("Write the correct reason for the change of seasons.", False), ("संधि के कारण लिखिए।", False),
+])
+def test_questions_for_the_exact_words(question, exact):
+    assert mp.asks_exact_words(question) is exact
+
+
+@pytest.mark.parametrize("term, other", [
+    ("aerobic", "anaerobic"), ("saturated", "unsaturated"), ("mitosis", "meiosis"), ("absorption", "adsorption"), ("reflection", "refraction"),
+    ("nitrate", "nitrite"), ("sulphate", "sulphite"), ("ethane", "ethene"), ("amylase", "amylose"), ("ferrous", "ferric"),
+    ("hypotonic", "hypertonic"), ("exothermic", "endothermic"), ("intercellular", "intracellular"), ("microscopic", "macroscopic"),
+    ("genotype", "phenotype"), ("latitude", "altitude"), ("afferent", "efferent"), ("neuron", "neutron"), ("nucleus", "nucleolus"),
+    ("वायवीय", "अवायवीय"), ("संतृप्त", "असंतृप्त"), ("परावर्तन", "अपवर्तन"), ("هوائي", "لاهوائي")])
+def test_a_term_that_looks_alike_is_no_spelling_slip(term, other):
+    for a, b in ((term, other), (other, term)):
+        assert not mp.keyword_found(a, f"it is {b} here") and mp.keyword_found(a, f"it is {a} here")
+    assert not mp.keyword_found(f"{term} process", f"the {other} process")
+
+
+@pytest.mark.parametrize("term, written", [
+    ("phosphorus", "phosphorous"), ("anaerobic", "anerobic"), ("photosynthesis", "photosynthasis"), ("mitochondria", "mitocondria"),
+    ("chloroplast", "cloroplast"), ("respiration", "respiraton"), ("विविधता", "वीवीधता"), ("प्रकाश संश्लेषण", "प्रकाश संशलेषण")])
+def test_a_spelling_slip_of_a_long_term_is_found(term, written):
+    assert mp.keyword_found(term, f"it is {written} here")
+
+
+# ── The list in a model answer ───────────────────────────────────────────────
+
+@pytest.mark.parametrize("key,head,items", [
+    ("Rocks break down slowly. Types: i) physical ii) chemical", "Rocks break down slowly. Types", ["physical", "chemical"]),
+    ("Metals that rust are few. Examples: iron, mild steel, cast iron.", "Metals that rust are few", ["iron", "mild steel", "cast iron"]),
+    ("Ways:\n• Close the tap\n• Mend the pipe", "Ways", ["Close the tap", "Mend the pipe"]),
+    ("(a) Close the tap (b) Mend the pipe", "", ["Close the tap", "Mend the pipe"]),
+    ("1) Causes: a) rain b) wind 2) Effects: a) floods b) hunger", "", ["Causes: a) rain b) wind", "Effects: a) floods b) hunger"]),
+    ("Snake – Reptile i) Its skin is dry", "Snake – Reptile", ["Its skin is dry"]),
+    ("Iron, copper and zinc", "", ["Iron", "copper", "zinc"]),
+    ("तेल तथा कोयला जलते हैं। उदाहरण: पेट्रोल, डीजल", "तेल तथा कोयला जलते हैं।", ["पेट्रोल", "डीजल"]),
+    # No lists.
+    ("From equation (i) the speed is 2 m/s", "From equation (i) the speed is 2 m/s", []),
+    ("Ice is light, and it floats on water.", "Ice is light, and it floats on water.", []),
+    ("Metals such as iron, copper and gold are strong.", "Metals such as iron, copper and gold are strong.", []),
+])
+def test_the_list_of_a_model_answer(key, head, items):
+    assert mp.key_list(key) == (head, items)
+
+
+def test_names_are_found_by_code():
+    (line,) = mp.question_plan(1, "short_answer", "Write the names of any two rocks.", model_answer="Granite, basalt (trap), marble")
+    assert line.names == ["Granite", "basalt (trap)", "marble"]
+    assert mp.names_award(line, "granit and trap rock")[0] == 1.0 and mp.names_award(line, "sand and marble")[0] == 0.5
+    # Sentences are for the model to judge.
+    (line,) = mp.question_plan(2, "short_answer", "Give any two uses of rocks.", model_answer="i) They are used for building houses and roads ii) They are cut into statues")
+    assert line.names == []
+
+
+@pytest.mark.parametrize("question,shown", [
+    ("Observe the picture and answer. What gives the energy?", True), ("Identify the following symbols.", True),
+    ("दिए गए चित्र को देखकर उत्तर लिखिए।", True), ("Draw a picture of a leaf.", False), ("Explain the water cycle.", False)])
+def test_a_question_about_a_printed_picture(question, shown):
+    assert mp.shows_picture(question) is shown

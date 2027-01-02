@@ -816,6 +816,72 @@ def clean_ocr_markdown(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
+# A label the student wrote in angle brackets: "<a>", "<ii>", "1>". The OCR takes it for HTML: "&lt;i&gt;",
+# or a tag with the label after it ("<i> ii>").
+_ANGLE_SIGN = r"(?:[ivxIVX]{1,5}|[a-hA-H]|\d{1,2})"
+_ANGLE_LABEL_RE = re.compile(
+    rf"(?:<|&lt;)\s*(?P<framed>{_ANGLE_SIGN})\s*(?:>|&gt;)(?:\s*(?P<again>{_ANGLE_SIGN})\s*(?:>|&gt;))?"
+    rf"|(?<!\w)(?P<closed>{_ANGLE_SIGN})(?:>|&gt;)(?=\s|<|$)")
+# What may stand before a label on its line: bullets, arrows, table cells and the labels above it ("Q 3]", "1.").
+_ANGLE_LEAD_MAX = 160
+_ANGLE_LEAD_RE = re.compile(r"(?:[\s\-–—•*·→⇒|?#\\_]|(?:Q\s?[.)\-]?\s?)?[\[(]?\w{1,3}[.)\]:]{1,2}(?=\s|$|[\[(]))*", re.IGNORECASE)
+
+
+def _angle_label_value(sign: str) -> Tuple[str, int]:
+    """("roman", 2) for "ii", ("letter", 1) for "a", ("num", 3) for "3". "iiii" is iv."""
+    low = sign.lower()
+    if low.isdigit():
+        return "num", int(low)
+    if low == "iiii":
+        return "roman", 4
+    return ("roman", ROMAN_INDEX[low] + 1) if low in ROMAN_INDEX else ("letter", ord(low[0]) - 96 if len(low) == 1 else 0)
+
+
+def _angle_labels(text: str) -> str:
+    """"<a> Wind mill" → "a) Wind mill", "<i> ii> Muscle" → "ii) Muscle", "1> Snake" → "1) Snake".
+
+    Only on a sheet that numbers its answers so: one label follows another ("<a>", "<b>"). "<b>" and "<i>"
+    that are closed again ("<b>Cell</b>") are bold and italics (Science 10 A, December 2026: a student's
+    "<a> <b> <c>" lost seven answers, "<b>" and "<i>" were taken out as formatting)."""
+    if ">" not in text and "&gt;" not in text:
+        return text
+
+    def closed_again(m: "re.Match[str]") -> bool:
+        """"<b>" with its "</b>", before another "<b>" is opened."""
+        if not m["framed"] or m[0][0] != "<":
+            return False
+        shut = re.compile(rf"<(/?)\s*{re.escape(m['framed'])}\s*>", re.IGNORECASE).search(text, m.start() + 1)
+        return shut is not None and shut[1] == "/"
+
+    found: List[Tuple["re.Match[str]", Tuple[str, int]]] = []
+    begin, line_end = 0, -1                # the line of the label being looked at
+    on_line = (-1, ("", 0))                # the last label of a line: where that line starts, and its value
+    for m in _ANGLE_LABEL_RE.finditer(text):
+        value = _angle_label_value(m["again"] or m["framed"] or m["closed"])
+        while line_end < m.start():
+            begin, line_end = line_end + 1, text.find("\n", line_end + 1)
+            line_end = line_end if line_end >= 0 else len(text)
+        goes_on = bool(m["framed"]) and on_line == (begin, (value[0], value[1] - 1))      # "<a> Wind mill <b> Kinetic energy"
+        if not value[1] or not (goes_on or m.start() - begin <= _ANGLE_LEAD_MAX) or closed_again(m):
+            continue
+        if goes_on or _ANGLE_LEAD_RE.fullmatch(re.sub(r"<[^<>]*>", " ", text[begin:m.start()])):
+            found.append((m, value))
+            on_line = begin, value
+    last: Dict[str, int] = {}
+    in_order = False
+    for _, (kind, n) in found:
+        in_order = in_order or last.get(kind) == n - 1
+        last[kind] = n
+    if not in_order:
+        return text
+    out, end = [], 0
+    for m, _ in found:
+        sign = m["again"] or m["framed"] or m["closed"]
+        out += [text[end:m.start()], "iv" if sign.lower() == "iiii" else sign, ") "]
+        end = m.end()
+    return "".join(out) + text[end:]
+
+
 _FORMULA_LABEL = r"(?:Q\.?\s*)?(?:\d{1,3}|[ivxIVX]{1,4}|[a-hA-H])\s*[.):]{1,2}|\(\s*(?:[ivxIVX]{1,4}|[a-hA-H]|\d{1,2})\s*\)"
 
 
@@ -1636,10 +1702,50 @@ def _booklet_rows(lines: List[str]) -> List[str]:
     return out
 
 
+# Printed on the cover of a board's answer book, in the words of one or more boards. No student writes
+# four of these in an answer.
+_COVER_PRINT = [re.compile(p, re.IGNORECASE) for p in (
+    r"bar\s?code|बारकोड",
+    r"candidate'?s?\s+sign|sign(?:ature)?\s+of\s+(?:the\s+)?candidate|क्षार्थीची\s+सही",
+    r"(?:supervisor|invigilator)'?s?\s+sign|sign(?:ature)?\s+of\s+(?:the\s+)?(?:supervisor|invigilator)|पर्यवेक्षक",
+    r"\bcent(?:er|re)\s+(?:no|number)\b|के(?:ं|न्)द्र\s+क्रमांक",
+    r"\bseat\s+(?:no|number)\b|बैठक\s+क्रमांक",
+    r"paper\s+set\s+code",
+    r"main\s+answer\s+book|supplementary\s+answer|उत्तरपत्रिके",
+    r"suppl[ie]ments?\s+attached|no\.?\s+of\s+suppl[ie]ments?",
+    r"\bhol+ow?\s?craft\s+sticker",
+    r"\bUID\b",
+    r"remarks\s+of\s+(?:the\s+)?cent(?:er|re)|malpractices?|गैरमार्ग",
+    r"language\s+of\s+answer|medium\s+of\s+answer|उत्तर\s+लेखनाची\s+भाषा",
+    r"to\s+be\s+filled\s+(?:in\s+)?by\s+the\s+(?:candidate|student|examiner|invigilator)",
+    r"instructions?\s+(?:to|for)\s+(?:the\s+)?(?:candidate|student|examinee)s?",
+)]
+_COVER_PRINT_MIN = 4
+_ANSWER_HEADING_RE = re.compile(r"\s*(?:q(?:uestion)?|ans)\s*[.)-]?\s*\d", re.IGNORECASE)
+# The first line of the student's own under the print: "Q.1", "1) (b) metaphase", "A] Interferon".
+_FIRST_ANSWER_RE = re.compile(r"\W*(?:(?:q(?:uestion)?|ans)\s*[.)-]?\s*\d|[\[(]?(?:\d{1,2}|[a-h]|[ivx]{1,4})[.)\]]{1,2}\s*\S)",
+                              re.IGNORECASE)
+
+
+def without_cover(page: List[str]) -> List[str]:
+    """The first page of a sheet without the print of an answer book's cover. Answers that start below the
+    print stay; a page with fewer of its phrases, or with "Q.1" above the last of them, is left alone."""
+    text = "\n".join(page)
+    hits = [list(rx.finditer(text)) for rx in _COVER_PRINT]
+    if sum(bool(h) for h in hits) < _COVER_PRINT_MIN:
+        return page
+    last = text.count("\n", 0, max(m.end() for h in hits for m in h))
+    if any(_ANSWER_HEADING_RE.match(line) for line in page[:last + 1]):
+        return page
+    below = page[last + 1:]
+    return below[next((i for i, line in enumerate(below) if _FIRST_ANSWER_RE.match(line)), len(below)):]
+
+
 def clean_answer_sheet(text: str) -> str:
     """Remove printed form fields before both label reading and free-text search."""
     # OCR sometimes puts all handwritten rows of a ruled booklet on one HTML line.
     text = re.sub(r"</tr>\s*(?=<tr\b)", "</tr>\n", text or "", flags=re.I)
+    text = _angle_labels(text)
     cleaned = clean_ocr_markdown(text)
     # A printed page counter between two form headers. Keep numeric answers
     # when there is no second header.
@@ -1662,6 +1768,8 @@ def clean_answer_sheet(text: str) -> str:
                 and re.search(r"question paper set code|main answer book", cover, re.I)
                 and not re.search(r"(?im)^\s*(?:q(?:uestion)?|ans)\s*[.)-]?\s*\d", cover)):
             del lines[starts[0]+1:starts[1]]
+        else:
+            lines[starts[0]+1:starts[1]] = without_cover(lines[starts[0]+1:starts[1]])
     for line in _booklet_rows(lines):
         if _FORM_HEADER.fullmatch(line) or re.fullmatch(r"(?:पृ\.\s*क्र\.|प्र\.\s*(?:सू|सं)\.|又第)", line):
             continue

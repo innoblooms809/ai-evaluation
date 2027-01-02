@@ -220,7 +220,8 @@ function clock(t, withDate) {
 const or = (v, f) => known(v) ? f(v) : NR;
 function statusHtml(s) {
   const map = {ok: ["✓", "Done", "var(--success-text)"], running: ["●", "Running", "var(--ocr)"],
-               failed: ["✕", "Failed", "var(--critical-text)"], interrupted: ["⚠", "Interrupted", "var(--warning-text)"]};
+               failed: ["✕", "Failed", "var(--critical-text)"], interrupted: ["⚠", "Interrupted", "var(--warning-text)"],
+               canceled: ["■", "Stopped", "var(--text-muted)"]};
   const [icon, label, color] = map[s] || ["?", s || "unknown", "var(--text-muted)"];
   return `<span class="status" style="color:${color}"><span aria-hidden="true">${icon}</span>${esc(label)}</span>`;
 }

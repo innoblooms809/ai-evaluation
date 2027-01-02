@@ -200,6 +200,7 @@ def evaluating_vl(monkeypatch):
     processor = FakeProcessor(fake_generate)
     model = FakeModel(processor)
     monkeypatch.setattr(p, "get_vl_model", lambda: (model, processor))
+    monkeypatch.setattr(p, "MARK_BY", "whole")      # that fake gives marks, not verdicts (test_marking_by_pieces.py)
     monkeypatch.setattr(p, "INTERNAL_API_TOKEN", "")
     p._KEY_EXTRACTION_CACHE.clear()
     p._SCHEME_READ_CACHE.clear()

@@ -108,12 +108,77 @@ def headed(question, sign):
     headed("Q.{}", "{})"), headed("Q.{}", "({})"), headed("Q. No. {}", "({})"), headed("Question No. {}\n", "{}."),
     headed("Ans. to Q. No. {}", "{})"), headed("Ans {}.", "{})"), headed("{})", "{})"), headed("Q.{}", "[{}]"),
     headed("Q-{}", "{}]"), headed("Q.{}", "{} -"), headed("Q.{}", "{} →"), headed("प्रश्न {}", "({})"),
+    headed("Q.{}", "<{}>"), headed("Q {}]", "{}&gt;"), headed("Q.{}", "&lt;{}&gt;"),
     lambda path, first: ".".join(path) + " ", lambda path, first: "Q" + "-".join(path) + ") ",
     lambda path, first: "\n".join(([f"Q.{path[0]}"] if first == 0 else []) + [f"{t})" for t in path[max(1, first):]]) + "\n",
 ], ids=["Q.2 B) 3)", "Q.2 (B) (3)", "Q. No. 2", "Question No. 2", "Ans. to Q. No.", "Ans 2.", "2) B) 3)", "[B] [3]", "B] 3]",
-        "B - 3 -", "B → 3 →", "प्रश्न 2", "2.B.3", "Q2-B-3)", "own lines"])
+        "B - 3 -", "B → 3 →", "प्रश्न 2", "<B> <3>", "B&gt; 3&gt;", "&lt;B&gt;", "2.B.3", "Q2-B-3)", "own lines"])
 def test_every_way_of_writing_the_labels(label):
     assert_placed(answers(sheet(label)), SAID)
+
+
+# ── Labels in angle brackets: the OCR writes them like HTML ───────────────────
+
+def test_a_tag_before_the_label_in_angle_brackets():
+    """"<ii>" comes as "<i> ii>", also inside a list the OCR wrote in HTML."""
+    text = ("Q.2 A) 1)\n<i> i> Sweat comes out\n<i> ii> Its evaporation cools us\n2)\n<ul>\n<li>&lt;i&gt;i&gt; Earthworms dig</li>\n"
+            "<li>&lt;i&gt;ii&gt; The soil becomes fertile</li>\n</ul>")
+    got = answers(text)
+    assert re.sub(r"\s+", " ", got["Q.2.a.1"]) == "i) Sweat comes out ii) Its evaporation cools us"
+    assert re.sub(r"\s+", " ", got["Q.2.a.2"]) == "i) Earthworms dig ii) The soil becomes fertile"
+
+
+@pytest.mark.parametrize("text", [
+    "<b>Photosynthesis</b> is the process\n<i>Hydra</i> lives in water\n<b>Note</b>",          # closed: bold, italics
+    "<b> makes the text bold\n<i> makes it slanted\n<u> draws a line under it",                 # tags in an answer about HTML
+    "x> 5 is one condition",                                                                    # no second label goes on with it
+    "A -> B\nB -> C", "x < 5 and y > 2", "if a <b> c then stop",
+])
+def test_no_label_is_made_of_tags_and_signs(text):
+    assert ps._angle_labels(text) == text
+
+
+def test_the_labels_of_the_choice_questions_read_one_too_high():
+    """The OCR counted a stroke more in every Roman numeral: the options say where the answers belong, and the one
+    in between that no option fits follows the count."""
+    paper = ps.parse_paper({"questions": [group(group(
+        q("The gas we need for burning is", 1, "mcq", options=["Helium", "Oxygen", "Neon", "Argon"]),
+        q("The largest planet is", 0, "mcq", options=["Jupiter", "Mars", "Venus", "Earth"]),
+        q("Sound cannot travel through", 2, "mcq", options=["Water", "Steel", "Vacuum", "Air"]),
+        q("The capital of Norway is", 3, "mcq", options=["Bergen", "Tromso", "Narvik", "Oslo"]),
+        q("A cube has this many faces", 1, "mcq", options=["Four", "Six", "Eight", "Twelve"]), numbering="numeric"),
+        q("Name the instrument that measures temperature.", "Thermometer", "very_short_answer"), numbering="upper")]})
+    got = answers("Q.1\n[A]\n<i>ii> (b) Oxygen\n<i>iii> (a) Jupiter\n<i>iiii> (c) Vacuum\n<i>v> (d) Osbo town\n<i>vi> (b) Six\n[B]\nThermometer",
+                  roots=paper)
+    assert [ps.read_option_choice(leaf, got.get(leaf.id, "")) for leaf in ps.leaves(paper)[:5]] == [1, 0, 2, 3, 1]
+
+
+# ── The cover of the answer book ──────────────────────────────────────────────
+
+COVER = ("Asha Patil\nHolocraft Sticker\nCentre No.:\nकेंद्र क्रमांक\nPaste the Barcode Sticker here\nSeat No.:\n(in Figure)\n(in Words)\n"
+         "Candidate's\nSignature\nSupervisor's\nSignature\n1. Take the bar code sticker from the supervisor.\n"
+         "2. Write nothing on the bar code.\nSubject/\nScience\nMain\n"
+         "Answer Book\nNo. of supplements\n1\n+\n=\nSpecific remarks of Centre conductor regarding\nmal")
+
+
+def test_the_cover_is_no_answer():
+    """Also when the OCR breaks "Main Answer Book" over two lines, or stops before it."""
+    for cover in (COVER, COVER[:COVER.index("Main\n")]):
+        text = f"--- Page 1 ---\n{cover}\n" + sheet(headed("Q.{}", "{})")).replace("--- Page 1 ---", "--- Page 2 ---", 1)
+        assert_placed(answers(text), SAID)
+        assert "Sticker" not in ps.clean_answer_sheet(text) and "remarks" not in ps.clean_answer_sheet(text)
+
+
+def test_answers_under_the_print_of_the_cover_are_kept():
+    text = f"--- Page 1 ---\n{COVER}\nQ.1 A) 1) (b) Oxygen\n2) (a) Jupiter\n--- Page 2 ---\n3) (c) Vacuum"
+    assert answers(text) == {"Q.1.a.1": "(b) Oxygen", "Q.1.a.2": "(a) Jupiter", "Q.1.a.3": "(c) Vacuum"}
+
+
+def test_a_first_page_with_answers_is_no_cover():
+    """A printed box with a few of the words of a cover, and "Q.1" above the last of them."""
+    text = "--- Page 1 ---\nSeat No. 12\nQ.1 B) Photosynthesis\nCentre No. 4\nSupervisor's Signature\nBarcode\n--- Page 2 ---\nC) Thermometer"
+    assert "Photosynthesis" in ps.clean_answer_sheet(text)
+    assert words(answers(text)["Q.1.b"]) >= {"photosynthesis"}
 
 
 # ── Labels misread, missing, on a lost page ───────────────────────────────────

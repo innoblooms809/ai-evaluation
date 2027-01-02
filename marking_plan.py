@@ -18,6 +18,9 @@ Defaults when the teacher wrote no split:
     • a question that asks only for a drawing / map work      → all marks on the diagram
     • a Map / Diagram question that also asks to write        → diagram 70 %, writing 30 %
     • any other question that also asks for a diagram          → diagram 30 %, writing 70 %
+    • a question that asks for more than one thing             → a criterion for each (question_plan):
+          "What is biodiversity? Write any four steps to conserve it."  (3)   definition 1 + 4 × ½
+          "State the difference between X and Y."                       (2)   2 differences × 1
     • everything else                                          → one overall criterion
 Marks are given in steps of ½ (¼ when the teacher's scheme uses quarters).
 
@@ -33,6 +36,7 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import paper_structure as ps
@@ -59,6 +63,9 @@ class Criterion:
     keywords: List[str] = field(default_factory=list)   # keyword criteria: the term(s)
     pick: int = 0           # pooled criteria: "any N" (N terms / points), 0 = each / all
     per: float = 0.0        # pooled criteria: marks per term / point
+    step: float = 0.0       # marks go in these steps (0: one term / point, else the plan's unit)
+    names: List[str] = field(default_factory=list)      # the model answer's own list of names for this line
+    pairs: bool = False     # the items are differences: each has two sides
 
     def describe(self) -> str:
         """The criterion as the model reads it."""
@@ -66,8 +73,8 @@ class Criterion:
             if self.pick and len(self.keywords) > 1:
                 return f"Any {self.pick} of these key terms ({self.per:g} each): {', '.join(self.keywords)}"
             return f"Uses the key term \"{self.keywords[0] if self.keywords else self.label}\" (or the same idea in other words)"
-        if self.kind == "point" and self.pick:
-            return f"{self.label}: any {self.pick} correct points, {self.per:g} mark(s) each"
+        if self.kind in ("point", "diagram") and self.pick:
+            return f"{self.label}: {self.per:g} for each correct one, up to {self.pick}"
         if self.kind == "overall":
             return "Overall answer: correct and complete compared with the model answer"
         return self.label
@@ -146,13 +153,16 @@ _DRAW_RE = re.compile(
     re.IGNORECASE,
 )
 # A diagram the student only reads ("study the diagram", "in the given figure").
+_FIGURE = r"(?:diagrams?|figures?|maps?|graphs?|pictures?|photos?|photographs?|images?|illustrations?)"
 _READ_FIGURE_RE = re.compile(
-    r"\b(?:given|following|above|below|adjoining|shown)\s+(?:diagram|figure|map|graph)\b"
-    r"|\b(?:diagram|figure|map|graph)\s+(?:given|shown|above|below)\b"
-    r"|\b(?:study|observe|look\s+at|refer\s+to|from|in)\s+the\s+(?:diagram|figure|map|graph)\b"
+    rf"\b(?:given|following|above|below|adjoining|shown)\s+(?:{_FIGURE}|symbols?|signs?|logos?|emblems?|icons?)\b"
+    rf"|\b{_FIGURE}\s+(?:given|shown|above|below)\b"
+    rf"|\b(?:study|observe|look\s+at|refer\s+to|from|in)\s+the\s+(?:given\s+|following\s+)?{_FIGURE}\b"
     r"|\bmarked\s+(?:as\s+)?[A-H]\b|\blabell?ed\s+(?:as\s+)?[A-H]\b",
     re.IGNORECASE,
 )
+_INDIC_FIGURE_RE = re.compile(r"(?:दिए\s+गए|दिये\s+गये|निम्न(?:लिखित)?|नीचे\s+दिए|खालील|दिलेल्या)\s+(?:चित्र|आरेख|आकृति|आकृती|नक्शे|मानचित्र)"
+                              r"|(?:चित्र|आकृति|आकृती)\S*\s+(?:को\s+)?(?:देख|निरीक्षण)|(?:الشكل|الصورة|الرسم)\s+(?:المقابل|التالي|المجاور|الآتي|أدناه|الموضح)")
 _WRITE_RE = re.compile(
     r"\b(explain|describe|write|state|define|discuss|mention|list|differentiate|distinguish|compare"
     r"|justify|elaborate|enumerate|outline(?!\s+map)|summari[sz]e|comment|why|how|what|which|give|calculate|find"
@@ -176,6 +186,49 @@ def needs_drawing(qtype: str, question_text: str) -> bool:
         # ("name the parts marked A–D in the given figure": written answers).
         return not (_READ_FIGURE_RE.search(text) and asks_writing(text))
     return False
+
+
+def shows_picture(question_text: str) -> bool:
+    """The question is about a printed picture ("Observe the picture …", "Identify the symbols")."""
+    return bool(_READ_FIGURE_RE.search(question_text or "") or _INDIC_FIGURE_RE.search(question_text or ""))
+
+
+# "Complete the following chart", "Complete the table": every blank is asked for.
+_COMPLETE_RE = re.compile(
+    r"\bcomplete\b[^.?!\n]{0,60}?\b(?:(?:flow\s*-?\s*)?chart|table|tree|web|cycle|series|diagram|figure|network|(?:concept|mind)\s+map)\b"
+    r"|\bfill\s+(?:in\s+|up\s+)?(?:the\s+)?(?:\w+\s+)?(?:table|(?:flow\s*-?\s*)?chart)\b"
+    r"|(?:तालिका|सारणी|तक्ता|ओघतक्ता|चार्ट|आरेख|आकृती)\s+(?:को\s+)?(?:पूर्ण|पूरा|पूरी|पुरा)|أكمل\s+(?:الجدول|المخطط|الشكل|الخريطة)", re.IGNORECASE)
+
+
+def asks_to_complete(question_text: str) -> bool:
+    """The question is a printed chart or table with blanks to fill in."""
+    return bool(_COMPLETE_RE.search(question_text or ""))
+
+
+# "What will you do? Your friend is under stress.": the model answer has only some of the good ideas.
+_OWN_IDEA_RE = re.compile(
+    r"^\W*suggest\b|\bwhat\s+(?:will|would|should|can|could)\s+you\s+(?:do|say|suggest|advise)\b|\bhow\s+(?:will|would)\s+you\s+(?:help|convince|react|behave|deal|solve|protect|save)\b"
+    r"|\bwhat\s+do\s+you\s+think\b|\b(?:in\s+)?your\s+(?:own\s+)?(?:opinion|views?)\b"
+    r"|आप\s+क्या\s+(?:करेंगे|करोगे|करेंगी)|तुम\s+क्या\s+करोगे|आपके\s+विचार|तुम्ही\s+काय\s+कराल|तुमचे\s+मत|ماذا\s+(?:ستفعل|تفعل)|(?:ما\s+)?رأيك", re.IGNORECASE)
+
+
+def asks_own_idea(question_text: str) -> bool:
+    """The question asks what the student would do or thinks: other good ideas than the model answer's are right too."""
+    return bool(_OWN_IDEA_RE.search(question_text or ""))
+
+
+# A language exercise: the exact words are the answer ("Change the voice", "Correct the sentence").
+_EXACT_WORDS_RE = re.compile(
+    r"\b(?:active|passive)\s+voice\b|\bchange\s+the\s+(?:voice|tense|number|gender)\b|\b(?:in)?direct\s+(?:speech|narration)\b|\breported\s+speech\b"
+    r"|\b(?:re-?write|transform|correct|combine|join|punctuate)\s+(?:the\s+|these\s+|this\s+)?(?:following\s+)?(?:pairs?\s+of\s+)?(?:incorrect\s+)?(?:sentences?|errors?|mistakes?|spellings?)\b"
+    r"|\bquestion\s+tags?\b|\b(?:correct|proper|right)\s+(?:form|tense|article|preposition)\b|\bdegrees?\s+of\s+comparison\b|^\W*translate\b"
+    r"|वाच्य|(?:वाक्य|वाक्यों|वाक्ये)\s*(?:को|का|में)?\s*(?:शुद्ध|बदल|रूपांतर)|शुद्ध\s+(?:कीजिए|करके|करा|रूप)|(?:काल|काळ|वचन|लिंग)\s*(?:बदल|परिवर्तन)|संधि\s*-?\s*विच्छेद|समास\s*-?\s*विग्रह"
+    r"|^\W*(?:अनुवाद|भाषांतर)|(?<!\w)(?:أعرب|اعرب|ترجم|صحح|صوب|اضبط)(?!\w)|للمجهول", re.IGNORECASE)
+
+
+def asks_exact_words(question_text: str) -> bool:
+    """One word more or less is the mistake: "Change the voice", "Correct the sentence"."""
+    return bool(_EXACT_WORDS_RE.search(question_text or ""))
 
 
 def asks_writing(question_text: str) -> bool:
@@ -237,8 +290,11 @@ _DEDUCT_RE = re.compile(
 _ANY_N_RE = re.compile(r"\bany\s+(\d+)\b|कोई\s*(?:भी\s*)?(\d+)|أي\s+(\d+)", re.IGNORECASE)
 _COUNT_ITEMS_RE = re.compile(
     r"\b(\d+)\s+(?:correct\s+|valid\s+|relevant\s+)?(points?|keywords?|key\s+terms?|terms?|reasons?|examples?|differences?"
-    r"|steps?|features?|uses?|functions?|advantages?|disadvantages?|characteristics?|properties|labels?|parts?)\b",
+    r"|steps?|features?|uses?|functions?|advantages?|disadvantages?|characteristics?|properties|labels?|parts?"
+    r"|blanks?|gaps?|boxes|entries|items?|facts?|names?|causes?|effects?|errors?|corrections?|sentences?)\b",
     re.IGNORECASE)
+# "½ for each of the 6 empty boxes": whatever is counted there.
+_EACH_OF_N_RE = re.compile(r"\b(?:each|every)\s+(?:one\s+)?of\s+(?:the\s+|these\s+|any\s+)*(\d+)\s+([^\W\d_][^\d,;:.()]*)", re.IGNORECASE)
 
 
 def _normalise_scheme(text: str) -> str:
@@ -383,8 +439,19 @@ def _rule_pieces(piece: str) -> List[str]:
             piece = rest
     if not piece:
         return []
-    if len(_LONE_NUM_RE.findall(piece)) < 2 or _EACH_RE.search(piece) or _times_rule(piece):
+    if len(_LONE_NUM_RE.findall(piece)) < 2 or _times_rule(piece):
         return [piece]
+    if _EACH_RE.search(piece):
+        # "1 for the outline and 1 per correct label": two rules, each with marks of its own.
+        # "1 mark each for name and function" is one.
+        bits = _AND_RE.split(piece)
+        parts = [bits[0]]
+        for joint, bit in zip(bits[1::2], bits[2::2]):
+            if _STARTS_WITH_MARKS_RE.match(bit) and _states_marks(bit) and _states_marks(parts[-1]):
+                parts.append(bit)
+            else:
+                parts[-1] = f"{parts[-1]}{joint}{bit}"
+        return [p.strip() for p in parts if p.strip()]
     # "diagram 2 marks and explanation 3 marks": two rules joined by "and" ("… and labelling"
     # with no marks of its own still belongs to the rule before it).
     bits = _AND_RE.split(piece)
@@ -504,7 +571,7 @@ def _counted_item(seg: str) -> str:
     item = named.group("item") if named else ""
     item = re.sub(r"\s+(?:carr(?:y|ies)|gets?|fetch(?:es)?|earns?|is|are|will|shall|to\s+be|worth|=)\b.*$", "",
                   item, flags=re.IGNORECASE).strip()
-    if not item or re.fullmatch(r"(?:points?|marks?|one|item)", item, re.IGNORECASE):
+    if not item or re.fullmatch(r"(?:points?|marks?|one|item|(?:(?:of|the|these|any|all)\s*)+)", item, re.IGNORECASE):
         return "points"
     return item
 
@@ -546,7 +613,7 @@ def _read_segment(seg: str) -> Optional[_Rule]:
             return None
         per = float(m.group(1))
         any_n = _ANY_N_RE.search(seg)
-        counted = _COUNT_ITEMS_RE.search(seg)
+        counted = _EACH_OF_N_RE.search(seg) or _COUNT_ITEMS_RE.search(seg)
         count = int(next(g for g in any_n.groups() if g)) if any_n else (int(counted.group(1)) if counted else None)
         if count is not None and abs(count - per) < 1e-9 and not any_n and not counted:
             count = None
@@ -829,6 +896,216 @@ def plan_from_model_reply(data: Any, total: float) -> Optional[List[Criterion]]:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+#  What the question asks for, one line of the plan each (the teacher gave no split)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+_ASK_VERB = (r"(?:give|write|state|list|name|mention|enlist|enumerate|suggest|cite|identify|define|explain|describe|discuss"
+             r"|differentiate|distinguish|compare|contrast|justify|elaborate|classify|outline|summari[sz]e)")
+_ASK_WH = r"(?:what|which|who|whom|whose|why|how|when|where)"
+_ASK_START_RE = re.compile(rf"^\W*(?:(?:also|then|briefly|hence|now|please)\s+)*(?:{_ASK_VERB}|{_ASK_WH})\b", re.IGNORECASE)
+# Hindi / Marathi: the verb ends the clause. Arabic: the clause starts with it.
+_ASK_INDIC_RE = re.compile(
+    r"क्या|क्यों|कैसे|कौन|किस|किन्हीं|लिखिए|लिखो|लिखें|बताइए|बताओ|बताएँ|दीजिए|समझाइए|समझाओ|वर्णन|परिभाषा|परिभाषित|अंतर|स्पष्ट\s*कीजिए"
+    r"|काय|का\s*\?|कसे|कोण|लिहा|सांगा|द्या|फरक|स्पष्ट\s*करा|व्याख्या")
+_ASK_ARABIC_RE = re.compile(r"(?:^|\s)و?(?:عرف|عرّف|اذكر|أذكر|اكتب|عدد|عدّد|اشرح|وضح|وضّح|علل|علّل|قارن|ما|ماذا|لماذا|كيف|من|متى|أين)(?=\s)")
+_CLAUSE_END_RE = re.compile(r"(?<=[?;।؟؛])\s*|(?<=[^\W\d_)\]]\.)\s+(?=[A-Z(]|[^\x00-\x7f])|\n+")
+_CLAUSE_JOINT_RE = re.compile(
+    rf",?\s+(?:and|also|then|&)\s+(?=(?:(?:also|then|hence|briefly)\s+)?(?:{_ASK_VERB}|{_ASK_WH})\b)"
+    r"|(?<=लिखिए|दीजिए)\s+(?:और|तथा|एवं|व)\s+|(?<=बताइए|कीजिए)\s+(?:और|तथा|एवं|व)\s+|(?<=समझाइए)\s+(?:और|तथा|एवं|व)\s+"
+    r"|(?<=लिहा|द्या)\s+(?:आणि|व)\s+|(?<=सांगा)\s+(?:आणि|व)\s+"
+    r"|\s+(?=و(?:عرف|عرّف|اذكر|أذكر|اكتب|عدد|عدّد|اشرح|وضح|وضّح|علل|علّل|قارن|ما|لماذا|كيف)\s)", re.IGNORECASE)
+_ASK_NUMBER_WORDS = {
+    **{w: n for w, n in _WORD_NUMBERS.items() if w.isascii()}, "दो": 2, "दोन": 2, "तीन": 3, "चार": 4, "पाँच": 5, "पांच": 5, "पाच": 5,
+    "छह": 6, "सहा": 6, "ثلاثة": 3, "ثلاث": 3, "أربعة": 4, "أربع": 4, "خمسة": 5, "خمس": 5, "ستة": 6, "ست": 6,
+}
+_ASK_NUMBER = "|".join(sorted(map(re.escape, _ASK_NUMBER_WORDS), key=len, reverse=True))
+# "any four steps", "give two reasons", "name its two types", "what are the three states": how many are asked for.
+# Not "why do two objects attract": the number has to be what is asked.
+_ASK_COUNT_RE = re.compile(
+    rf"\bany\s+(?P<a>{_ASK_NUMBER}|\d{{1,2}})\b"
+    rf"|\b(?:{_ASK_VERB}|down|(?:what|which)\s+are)\s+(?:(?:the|its|their|his|her|these|at\s+least|atleast|only|names?|of|down|down\s+the|me)\s+)*"
+    rf"(?P<b>{_ASK_NUMBER}|\d{{1,2}})\s+(?=[^\W\d_])"
+    rf"|(?:कोई\s*(?:भी|सी)?|किन्हीं|कोणतेही|कोणत्याही|कोणतीही|أي)\s*(?P<c>{_ASK_NUMBER}|\d{{1,2}})(?!\w)"
+    rf"|(?<!\w)(?P<d>{_ASK_NUMBER}|\d{{1,2}})\s+(?:उदाहरण|कारण|उपाय|लाभ|उपयोग|अंतर|विशेषता|गुण|नाम|फायदे|उपयोग|वैशिष्ट्य"
+    r"|أمثلة|أسباب|فوائد|خصائص|استخدامات|فروق|خطوات|أنواع)", re.IGNORECASE)
+# "two" as the ending of an Arabic word: "اذكر مرحلتين", "مثالين".
+_ARABIC_DUAL_RE = re.compile(r"(?:^|\s)(?:مثالين|سببين|فرقين|استخدامين|نوعين|عاملين|شرطين|عنصرين|مصدرين|قسمين|جزأين|جزئين|هدفين|حلين|دليلين|أثرين|مظهرين|اسمين|عضوين|مرضين|اقتراحين)(?!\w)"
+                             r"|(?:اذكر|أذكر|اكتب|عدد|عدّد|هات|أعط|اعط|سم|سمّ|حدد|اقترح)\s+(?!ال)[^\W\d_]{2,}تين(?!\w)")
+# "in two sentences", "any two questions", "with two examples" (the explanation counts too).
+_COUNTS_NOTHING_RE = re.compile(r"^\s*(?:(?:sub\s*-?\s*)?(?:questions?|parts?|bits?)|marks?|sentences?|lines?|words?|paragraphs?|pages?|m"
+                                r"|(?:of|from)\s+(?:the\s+following|these|those))\b", re.IGNORECASE)
+_WITH_N_RE = re.compile(rf"\b(?:with|using)\s+(?:the\s+help\s+of\s+)?(?:any\s+|at\s+least\s+)?(?:{_ASK_NUMBER}|\d{{1,2}})\b", re.IGNORECASE)
+# "any five features and two limits": a second number is a second list.
+_SECOND_COUNT_RE = re.compile(rf"\s+and\s+(?:any\s+)?(?P<n>{_ASK_NUMBER}|\d{{1,2}})\s+(?=[^\W\d_])", re.IGNORECASE)
+# "Why did the strike fail? Give any three reasons.": the second sentence only says how many.
+_HOW_MANY_RE = re.compile(
+    rf"^\W*(?:{_ASK_VERB}\s+)?(?:any\s+|at\s+least\s+|only\s+)*(?:{_ASK_NUMBER}|\d{{1,2}})\s*(?:of\s+(?:them|these)\b\s*)?"
+    r"(?:(?:main|important|major|different|such|suitable|valid)\s+)*(?:reasons?|causes?|points?|factors?|ways?|steps?|measures?|methods?)?"
+    r"(?:\s+(?:for|in\s+support\s+of|to\s+support)\s+(?:your|the|this|it)\b[\w\s]{0,20})?\W*$"
+    rf"|^\W*(?:इसके\s+|याची\s+)?(?:(?:कोई|किन्हीं|कोणतीही|कोणतेही)\s*(?:भी\s*)?)?(?:{_ASK_NUMBER}|\d{{1,2}})\s+(?:मुख्य\s+|प्रमुख\s+)?(?:कारण|कारणे|बिंदु|मुद्दे|उपाय|तरीके|मार्ग)\s*\S*\W*$"
+    rf"|^\W*(?:اذكر|أذكر|اكتب|عدد|عدّد)\s+(?:{_ASK_NUMBER}|\d{{1,2}})\s+(?:أسباب|طرق|نقاط|عوامل|خطوات)\W*$", re.IGNORECASE)
+# "Explain how a dam is useful. Give any three uses.": the same thing twice. Not "How does a magnet work? Give two uses."
+_USES_RE = re.compile(rf"^\W*(?:{_ASK_VERB}\s+)?(?:any\s+|at\s+least\s+)*(?:{_ASK_NUMBER}|\d{{1,2}})\s+(?:of\s+its\s+)?(?:uses|advantages|benefits|points)\W*$", re.IGNORECASE)
+_USEFUL_RE = re.compile(r"\b(?:useful(?:ness)?|uses|used|importan(?:t|ce)|benefits?|beneficial|advantages?)\b", re.IGNORECASE)
+# … of what the sentence before asks: reasons, ways, effects. Not "Which gas …? Give two reasons."
+_ASKS_SEVERAL_RE = re.compile(r"\b(?:why|how|reasons?|causes?|effects?|(?:what|which)\s+are)\b|क्यों|कैसे|कारण|प्रभाव|कसे|का\s*\?|لماذا|كيف|أسباب", re.IGNORECASE)
+_DEFINE_RE = re.compile(
+    r"^\W*(?:define\b|what\s+(?:is|are)\s+(?:meant\s+by\b|(?:an?\s+)?[\w'’\-]+(?:\s+[\w'’\-]+){0,2}\s*\??\s*$)"
+    r"|what\s+do\s+you\s+(?:mean|understand)\s+by\b|(?:give|write|state)\s+the\s+(?:meaning|definition)\b)"
+    r"|परिभाषा|परिभाषित|म्हणजे\s*काय|व्याख्या|^\W*(?:عرف|عرّف)(?=\s)", re.IGNORECASE)
+_WHAT_IS_THE_RE = re.compile(r"^\W*what\s+(?:is|are)\s+(?:the|your|its|their|this|that|these|those|he|she|it|they|his|her)\b", re.IGNORECASE)
+_DIFFERENCE_RE = re.compile(r"\bdifferences?\b|\bdifferentiate\b|\bdistinguish\b|अंतर|फरक|قارن|الفرق|فروق", re.IGNORECASE)
+# One piece of writing, or one side of a choice: not several things asked.
+_ONE_PIECE_RE = re.compile(
+    r"\b(?:letter|essay|paragraph|story|speech|article|notice|application|e-?mail|dialogue|diary|poem|report|debate|composition"
+    r"|précis|precis|advertisement|poster|invitation|message|summary)\b"
+    r"|पत्र|निबंध|अनुच्छेद|कहानी|कथा|भाषण|सूचना\s*लेखन|مقال|رسالة|قصة|خطبة", re.IGNORECASE)
+_CHOICE_IN_TEXT_RE = re.compile(r"\bOR\b|(?i:\beither\b|\bany\s+(?:one|two|three|four|\d)\s+of\s+the\s+following\b|अथवा|किंवा)")
+_MARKS_PER_ASK_RE = re.compile(rf"[(\[]\s*({_NUM}(?:\s*\+\s*{_NUM})+)\s*(?:=\s*{_NUM}\s*)?(?:{_MARK_WORDS})?\s*[)\]]", re.IGNORECASE)
+# Types whose marks go by other rules (steps of a calculation, one objective answer).
+_NOT_SPLIT_TYPES = {"numerical", "code", "mcq", "assertion_reason", "true_false", "fill_in_the_blank", "match"}
+
+
+@dataclass
+class Ask:
+    """One thing a question asks for: "Define osmosis", "give any two examples" (count 2)."""
+    text: str
+    count: int = 1
+    definition: bool = False
+    difference: bool = False
+
+
+def question_asks(question_text: str, of_group: bool = False) -> List[Ask]:
+    """What a question asks for, in its order: "What is biodiversity? Write any four steps to
+    conserve it." → the definition, then 4 steps. Sentences that ask nothing are left out.
+    `of_group`: the text stands over several parts, where "(any three)" is a choice of parts."""
+    def number(word: str) -> int:
+        return int(word) if word.isdigit() else _ASK_NUMBER_WORDS.get(word.lower(), 1)
+
+    text = re.sub(r"[ \t]+", " ", unicodedata.normalize("NFC", question_text or "")).strip()
+    asks: List[Ask] = []
+    for sentence in _CLAUSE_END_RE.split(text):
+        for clause in _CLAUSE_JOINT_RE.split(sentence or ""):
+            clause = (clause or "").strip()
+            asking = (_ASK_START_RE.match(clause) or clause.endswith(("?", "؟")) or _ASK_INDIC_RE.search(clause)
+                      or _ASK_ARABIC_RE.search(clause))
+            if not asking or len(re.findall(r"[^\W\d_]", clause)) < 4:
+                continue
+            count, second = 1, None
+            m = _ASK_COUNT_RE.search(clause)
+            tail = clause[m.end():] if m else ""
+            if m and not _COUNTS_NOTHING_RE.match(tail) and not _WITH_N_RE.search(clause) \
+                    and not (of_group and not re.match(r"\s*[^\W\d_]", tail)):
+                count = number(next(g for g in m.groups() if g))
+                second = _SECOND_COUNT_RE.search(clause, m.end())
+            elif _ARABIC_DUAL_RE.search(clause):
+                count = 2
+            first = clause[:second.start()] if second else clause
+            asks.append(Ask(first, max(count, 1), bool(_DEFINE_RE.search(clause)) and not _WHAT_IS_THE_RE.match(clause),
+                            bool(_DIFFERENCE_RE.search(clause))))
+            if second:
+                asks.append(Ask(clause[second.start("n"):], max(number(second.group("n")), 1)))
+    joined: List[Ask] = []
+    for a in asks:
+        before = joined[-1] if joined else None
+        if (before and a.count > 1 and before.count == 1 and not before.definition
+                and (_HOW_MANY_RE.match(a.text) and _ASKS_SEVERAL_RE.search(before.text)
+                     or _USES_RE.match(a.text) and _USEFUL_RE.search(before.text))):
+            joined[-1] = Ask(f"{before.text} {a.text}", a.count, False, before.difference or a.difference)
+        else:
+            joined.append(a)
+    asks = joined
+    # "Identify me / Who am I? … Who am I?": asked twice, one thing.
+    def plain(a: Ask) -> str:
+        return re.sub(r"\W+", " ", a.text).strip().lower()
+    return [a for i, a in enumerate(asks)
+            if not any(plain(a) in plain(b) and (len(plain(b)) > len(plain(a)) or j < i) for j, b in enumerate(asks) if j != i)]
+
+
+def one_piece_of_writing(question_text: str) -> bool:
+    """A letter, an essay, a story …: marked as one piece of writing, not point by point."""
+    return bool(_ONE_PIECE_RE.search(question_text or ""))
+
+
+def _share_asks(asks: List[Ask], total: float, unit: float) -> Optional[List[Tuple[float, float]]]:
+    """(marks, marks per item) for each ask, or None when the part's marks can't be shared in
+    steps of `unit`. An item of a list gets a round mark (1, ½, 2 …); a definition next to
+    something longer gets 1."""
+    def steps(v: float) -> bool:
+        return v >= unit - 1e-9 and abs(v / unit - round(v / unit)) < 1e-6
+
+    items = sum(a.count for a in asks if a.count > 1)
+    plain = [a for a in asks if a.count == 1]
+    if not items:
+        if len(plain) > 1 and total >= 3 and 0 < sum(a.definition for a in plain) < len(plain):
+            d = 1.0 if total < 8 else 2.0
+            rest = [a for a in plain if not a.definition]
+            left = total - d * (len(plain) - len(rest))
+            shares = iter(split_marks(left, len(rest), unit)) if left >= unit * len(rest) - 1e-9 else None
+            out = [(d, 0.0) if a.definition else (next(shares), 0.0) for a in plain] if shares else []
+        else:
+            out = [(v, 0.0) for v in split_marks(total, len(plain), unit)]
+        return out if out and all(steps(v) for v, _ in out) else None
+    if not plain:
+        per = total / items
+        return [(round(per * a.count, 2), per) for a in asks] if steps(per) else None
+    for per in (1.0, 0.5, 2.0, 1.5, 3.0, 2.5):
+        left = total - per * items
+        if left < unit * len(plain) - 1e-9 or left > max(2.0 * len(plain), total / 2) + 1e-9:
+            continue
+        shares = split_marks(left, len(plain), unit)
+        if all(steps(v) for v in shares):
+            it = iter(shares)
+            return [(round(per * a.count, 2), per) if a.count > 1 else (next(it), 0.0) for a in asks]
+    return None
+
+
+def question_plan(total: float, qtype: str, asks_text: str, unit: float = DEFAULT_UNIT,
+                  of_group: bool = False, model_answer: str = "") -> Optional[List[Criterion]]:
+    """The part's criteria from what its question asks, or None when it asks for one thing only
+    (or its marks can't be shared): it is then marked as a whole.
+
+        "What is biodiversity? Write any four steps to conserve it."  (3)   definition 1 + 4 × ½
+        "Define GM crops and give any two examples."                  (2)   definition 1 + 2 × ½
+        "Write the names of any two vestigial organs."                (1)   2 × ½
+        "State the difference between X and Y."                       (2)   2 differences × 1"""
+    if qtype in _NOT_SPLIT_TYPES or total < 2 * unit or _ONE_PIECE_RE.search(asks_text or "") \
+            or _CHOICE_IN_TEXT_RE.search(asks_text or "") or st.is_calculation(asks_text or ""):
+        return None
+    asks = question_asks(asks_text, of_group)
+    if not asks or len(asks) > 6:
+        return None
+    if len(asks) == 1 and asks[0].count == 1:
+        if asks[0].difference and total >= 2 and float(total).is_integer() and total <= 6:
+            asks[0].count = int(total)
+        else:
+            return None
+    shares = None
+    written = _MARKS_PER_ASK_RE.search(asks_text)        # "(1 + 2)" after the question
+    if written:
+        given = [float(x) for x in re.findall(_NUM, written.group(1))]
+        if len(given) == len(asks) and abs(sum(given) - total) < 0.01:
+            shares = [(v, v / a.count if a.count > 1 else 0.0) for v, a in zip(given, asks)]
+    shares = shares or _share_asks(asks, total, unit)
+    if not shares:
+        return None
+    out = []
+    for a, (marks, per) in zip(asks, shares):
+        label = _MARKS_PER_ASK_RE.sub(" ", a.text)
+        label = re.sub(r"\s+", " ", label).strip(" .;:-–।")
+        label = label if len(label) <= 160 else label[:157].rstrip() + "…"
+        label = label[:1].upper() + label[1:]
+        out.append(Criterion("", "point", label, round(marks, 2), [], a.count if a.count > 1 else 0,
+                             round(per, 4) if a.count > 1 else 0.0, step=unit, pairs=a.difference and a.count > 1))
+    counted = [c for c in out if c.pick]
+    if len(counted) == 1 and not counted[0].pairs:
+        # "Write any two vestigial organs", model answer "Appendix, tail bone, ear muscles": code
+        # finds these names in an answer.
+        counted[0].names = listed_names(model_answer)
+    return _renumber(out)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 #  Building the plan
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -848,8 +1125,10 @@ def diagram_criteria(marks: float, question_text: str, unit: float = DEFAULT_UNI
 
 def default_plan(total: float, qtype: str, question_text: str, unit: float = DEFAULT_UNIT,
                  diagram_share_with_writing: float = DIAGRAM_SHARE_WITH_WRITING,
-                 diagram_share_in_diagram_question: float = DIAGRAM_SHARE_IN_DIAGRAM_QUESTION) -> MarkingPlan:
-    """The plan when the teacher gave no split (see the module docstring)."""
+                 diagram_share_in_diagram_question: float = DIAGRAM_SHARE_IN_DIAGRAM_QUESTION,
+                 group_text: str = "", model_answer: str = "") -> MarkingPlan:
+    """The plan when the teacher gave no split (see the module docstring). `group_text`: the
+    instruction over the part when that says what is asked ("Write one characteristic of each")."""
     drawing = needs_drawing(qtype, question_text)
     writing = asks_writing(question_text)
     if drawing and not writing:
@@ -859,14 +1138,16 @@ def default_plan(total: float, qtype: str, question_text: str, unit: float = DEF
         d = min(max(round_to_unit(total * share, unit), unit), round(total - unit, 2))
         criteria = diagram_criteria(d, question_text, unit) + [Criterion("", "overall", "Written answer", round(total - d, 2))]
     else:
-        criteria = [Criterion("", "overall", "Overall answer", total)]
+        criteria = (question_plan(total, qtype, group_text or question_text, unit, bool(group_text), model_answer)
+                    or [Criterion("", "overall", "Overall answer", total)])
     return MarkingPlan(total=total, criteria=_renumber(criteria), source="default", unit=unit)
 
 
 def build_plan(total: float, qtype: str, question_text: str, scheme: str = "",
                keywords: Sequence[str] = (), keywords_score: bool = False,
                diagram_share_with_writing: float = DIAGRAM_SHARE_WITH_WRITING,
-               diagram_share_in_diagram_question: float = DIAGRAM_SHARE_IN_DIAGRAM_QUESTION) -> MarkingPlan:
+               diagram_share_in_diagram_question: float = DIAGRAM_SHARE_IN_DIAGRAM_QUESTION,
+               group_text: str = "", model_answer: str = "") -> MarkingPlan:
     """The part's plan: from its own marking scheme when that gives a split, else the defaults.
 
     `keywords_score`: the teacher wants marks per keyword even though the scheme doesn't
@@ -876,14 +1157,21 @@ def build_plan(total: float, qtype: str, question_text: str, scheme: str = "",
     if scheme and scheme.strip():
         criteria, warnings, unread = read_scheme(scheme, total, keywords)
         if criteria:
+            if (any(c.kind == "diagram" for c in criteria) and needs_drawing(qtype, question_text)
+                    and not asks_writing(question_text)):
+                # "Sketch and label": a scheme's "1 for a recognisable outline" is about the drawing.
+                for c in criteria:
+                    c.kind = "diagram" if c.kind in ("point", "overall") else c.kind
             return MarkingPlan(total=total, criteria=criteria, source="teacher", unit=unit,
                                scheme_text=scheme.strip(), warnings=warnings)
-        plan = default_plan(total, qtype, question_text, unit, diagram_share_with_writing, diagram_share_in_diagram_question)
+        plan = default_plan(total, qtype, question_text, unit, diagram_share_with_writing, diagram_share_in_diagram_question,
+                            group_text, model_answer)
         plan.scheme_text = scheme.strip()
         plan.needs_model_read = unread
         plan.warnings.extend(warnings)
         return plan
-    plan = default_plan(total, qtype, question_text, unit, diagram_share_with_writing, diagram_share_in_diagram_question)
+    plan = default_plan(total, qtype, question_text, unit, diagram_share_with_writing, diagram_share_in_diagram_question,
+                            group_text, model_answer)
     if keywords_score and keywords:
         criteria, _, _ = read_scheme("keywords 1 mark each", total, keywords)
         if criteria:
@@ -895,10 +1183,72 @@ def build_plan(total: float, qtype: str, question_text: str, scheme: str = "",
 #  Keywords
 # ═══════════════════════════════════════════════════════════════════════════════
 
+# Words that turn a term round, and school terms that are nearly written the same and mean something
+# else (by their beginnings; "/" = the same term, Indic ones without vowel signs).
+_NEGATIVE_PREFIXES = ("an", "a", "un", "in", "im", "non", "dis", "anti", "ir", "il", "mal", "de", "अन", "अ", "गर", "لا")
+_LOOK_ALIKES = [[tuple(term.split("/")) for term in group.split()] for group in (
+    "reflect refract diffract", "convect conduct", "absor adsor", "isotop isoton isobar isomer isotherm", "neuron neutron", "proton photon",
+    "electron electrod electroly", "amplitud altitud attitud latitud longitud", "hexagon heptagon", "stalact stalagm", "mitos/mitot meios/meiot",
+    "chloropl chromopl leucopl", "chromatin chromatid chromosom", "nucleu nucleol", "nucleot nucleos", "adenin adenos", "thymin thiamin",
+    "ureter urethr", "arteriol artery/arter", "glycog glucag", "pollin pollut", "preposit proposit", "simil smil", "genotyp phenotyp", "afferent efferent",
+    "immigra emigra", "inspirat expirat", "inhal exhal", "import importan export", "inflat deflat", "acceler deceler", "anabol catabol", "anod cathod", "anion cation",
+    "induct conduct", "autotroph heterotroph", "prokaryot eukaryot", "monocot dicot", "haploid diploid", "concav convex", "digest ingest egest",
+    "fission fusion", "molal molar", "momentum moment", "inertia inert", "friction fraction reaction refraction", "radiu radium",
+    "meteorit meteoroid meteor", "equator equation", "insulin inulin", "secretion section", "organ organic organis", "carbon carbonat", "general generat",
+    "plant planet", "heat heart", "power powder", "light lightn", "weather whether", "party parity", "plain plane",
+    "metal mental", "moral mortal", "solute solution solvent",
+    "परवरत अपवरत ववरत", "समयगम वषमयगम", "परकरय यकरय")]
+# "hypotonic" / "hypertonic": the same word behind another beginning.
+_OTHER_BEGINNINGS = [group.split() for group in ("hypo hyper", "exo endo ecto meso", "inter intra", "micro macro", "homo hetero", "mono di tri poly")]
+# "nitrate" / "nitrite", "ethane" / "ethene", "amylase" / "amylose", "ferrous" / "ferric".
+_CHEMICAL_RE = re.compile(r"(\w*(?:meth|eth|prop|but|pent|hex|alk|benz|nitr|sul(?:ph|f)|phosph|chlor|brom|iod|fluor|carbon|ferr|cupr|mercur"
+                          r"|amyl|lact|malt|sucr|cellul|prote|lip))(anol|anal|an|en|yn|ol|al|at|it|id|in|ic|ou|as|os|yl)e?s?$")
+_FIRST_SOUNDS = ((re.compile(r"^(?:cn|pn|ps|pt|mn|gn|kn|wr)"), lambda m: m.group(0)[1]), (re.compile(r"^(?:ph|f)"), "p"), (re.compile(r"^c(?=[eiy])"), "s"),
+                 (re.compile(r"^[cq]"), "k"), (re.compile(r"^x"), "z"), (re.compile(r"^g(?=[eiy])"), "j"))
+
+
+def _first_sound(word: str) -> str:
+    for pattern, sound in _FIRST_SOUNDS:
+        word = pattern.sub(sound, word)
+    return word[:1]
+
+
+def other_term(a: str, b: str) -> bool:
+    """Two words of which one is no spelling mistake of the other, however alike they look: two terms
+    that are easily confused, or two that begin with another letter and sound ("water" / "matter")."""
+    return a != b and (confusable(a, b) or a.isascii() and b.isascii() and a[:1] != b[:1] and _first_sound(a) != _first_sound(b))
+
+
+@lru_cache(maxsize=100000)
+def confusable(a: str, b: str) -> bool:
+    """Two school terms that look alike and mean something else, often the opposite: "aerobic" /
+    "anaerobic", "mitosis" / "meiosis", "nitrate" / "nitrite", "genotype" / "phenotype"."""
+    longer, shorter = (a, b) if len(a) >= len(b) else (b, a)
+    if a == b or not shorter:
+        return False
+    if longer[:2] != shorter[:2]:
+        for prefix in _NEGATIVE_PREFIXES:
+            if longer.startswith(prefix) and difflib.SequenceMatcher(None, longer[len(prefix):], shorter, autojunk=False).ratio() >= 0.9:
+                return True
+    for group in _LOOK_ALIKES:
+        mine, other = ([i for i, term in enumerate(group) if w.startswith(term)] for w in (a, b))
+        if mine and other and mine != other:
+            return True
+    for group in _OTHER_BEGINNINGS:
+        rest = [[w[len(p):] for p in group if w.startswith(p)] for w in (a, b)]
+        if rest[0] and rest[1] and rest[0][0] and rest[1][0] and not (a.startswith(tuple(p for p in group if b.startswith(p)))) \
+                and difflib.SequenceMatcher(None, rest[0][0], rest[1][0], autojunk=False).ratio() >= 0.8:
+            return True
+    ca, cb = _CHEMICAL_RE.fullmatch(a), _CHEMICAL_RE.fullmatch(b)
+    return bool(ca and cb and ca.group(1) == cb.group(1) and ca.group(2) != cb.group(2))
+
+
 def _kw_norm(text: str) -> str:
     # Formulas in one notation first (science_text): "\text{H}_2\text{O}", "H₂O" and "H2O" are
-    # one key term, "0·2" is "0.2", "\lambda" is "λ".
+    # one key term, "0·2" is "0.2", "\lambda" is "λ". Indic words without their vowel signs, which
+    # the OCR often gets wrong.
     text = ps.fold_arabic(st.plain_science(text or "")).lower()
+    text = "".join(c for c in text if not "ऀ" <= c <= "ൿ" or not unicodedata.category(c).startswith("M"))
     text = re.sub(r"[^\w\s]", " ", text)
     return re.sub(r"\s+", " ", text).strip()
 
@@ -912,20 +1262,22 @@ def _stem(word: str) -> str:
     return word
 
 
-def _ar_strip(word: str) -> str:
+def without_article(word: str) -> str:
+    """An Arabic word without what is written onto its front ("الهواء" → "هواء")."""
     return re.sub(r"^(?:وال|بال|كال|فال|لل|ال|و|ب)(?=\S{3,})", "", word)
 
 
 def keyword_found(keyword: str, answer: str) -> bool:
     """The key term is in the answer: the same words (any case, Arabic spelling variants,
-    simple plural / -ed / -ing endings), or a near spelling of a long word ("chlorophyl")."""
+    simple plural / -ed / -ing endings), or a near spelling of a long word ("chlorophyl") that is no
+    other term ("anaerobic" for "aerobic")."""
     k, a = _kw_norm(keyword), _kw_norm(answer)
     if not k or not a:
         return False
     if re.search(rf"(?<!\w){re.escape(k)}(?!\w)", a):
         return True
-    k_words = [_ar_strip(_stem(w)) for w in k.split()]
-    a_words = [_ar_strip(_stem(w)) for w in a.split()]
+    k_words = [without_article(_stem(w)) for w in k.split()]
+    a_words = [without_article(_stem(w)) for w in a.split()]
     n = len(k_words)
     if n == 0 or len(a_words) < n:
         return False
@@ -934,13 +1286,104 @@ def keyword_found(keyword: str, answer: str) -> bool:
         window = " ".join(a_words[i:i + n])
         if window == target:
             return True
-        if len(target) >= 5 and difflib.SequenceMatcher(None, window, target, autojunk=False).ratio() >= 0.86:
+        if (len(target) >= 5 and difflib.SequenceMatcher(None, window, target, autojunk=False).ratio() >= 0.86
+                and not any(other_term(w, k) for w, k in zip(a_words[i:i + n], k_words))):
             return True
     return False
 
 
+# A list entry's label: "ii)", "2.", "(b)", or a bullet at the start of a line.
+_LIST_LABEL_RE = re.compile(r"(?:^|(?<=[\s:.;|,]))\(?(?:([ivx]{1,5})|(\d{1,2}))[.)]\s*(?=\S)|(?:^|(?<=[\s:;|]))\(?([a-h])\)\s*(?=\S)"
+                            r"|(?:^|(?<=\n))[^\S\n]*(?:([a-h])\.|([•▪●*\-–]))\s+(?=\S)", re.IGNORECASE)
+_ROMAN = ("i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii")
+# One "i)" alone is a list of one entry, when it is no reference ("from equation (i)").
+_REFERS_RE = re.compile(r"\b(?:equations?|eqn?s?|from|in|of|by|using|formula|steps?|reaction|law|fig(?:ure)?|case|part|section|table|and|with|see)\.?\s*$", re.IGNORECASE)
+# What introduces a list: "Examples: BT cotton, golden rice", "e.g.", "Uses:", "उदाहरण:", "أمثلة:".
+_LIST_LEAD = r"(?:\be\.?\s*g\b\.?|\b(?:uses?|examples?|ex|eg)\b\s*[:.\-–]?|\bfor\s+example\b|(?:उदाहरण|उदा\.?|उपयोग|उपाय)\s*[:.\-–]?|(?:أمثلة|مثل|مثال)\s*:?)"
+# Words of a sentence: "Acids are sour, e.g. vinegar" is no list of names.
+SENTENCE_WORD_RE = re.compile(r"\b(?:is|are|was|were|has|have|had|can|will|may|must|it|they|which|that|because|when|if|does|such\s+as|e\.?\s*g)\b|(?<!\S)(?:है|हैं|था|थे|आहे|आहेत)(?!\S)", re.IGNORECASE)
+_LIST_LEAD_END_RE = re.compile(rf"{_LIST_LEAD}\s*[:.\-–]?\s*$", re.IGNORECASE)
+_INLINE_LIST_RE = re.compile(rf"(?:^|(?<=[\s.;(,।])){_LIST_LEAD}\s*[:\-–,]?\s*(?P<names>[^.;।\n]+)[.;।)\s]*$", re.IGNORECASE)
+# The last sentence is a heading with its list: "Types: physical weathering, chemical weathering."
+_HEADED_LIST_RE = re.compile(r"(?:^|(?<=[.;।؟!?\n\"”]))\s*[^\s:.;,،।؟!?]+(?:\s+[^\s:.;,،।؟!?]+){0,2}\s*:\s*(?P<names>[^.;।:\n]+)[.;।)\s]*$")
+_LISTED_MAX = 4           # the most words of an item of a list of names: "herbicide tolerant cotton plant"
+
+
+def key_list(key: str) -> Tuple[str, List[str]]:
+    """A model answer → (the text before its list, the items of the list): "… is called X. e.g.
+    i) BT cotton ii) golden rice" → ("… is called X", ["BT cotton", "golden rice"]); "Rhizobium,
+    Azotobacter, Nostoc" → ("", the three names). No list: (the text, [])."""
+    text = re.sub(r"\[(?:diagram|image|figure)[^\]]*\]", " ", key or "", flags=re.IGNORECASE)
+    marks = _list_labels(text)
+    if marks:
+        ends = [m.start() for m in marks[1:]] + [len(text)]
+        items = [text[m.end():end].strip(" \t\n.;,|") for m, end in zip(marks, ends)]
+        head = _LIST_LEAD_END_RE.sub("", text[:marks[0].start()].strip(" \n.;,:"))
+        return head.strip(" \n.;,:\"“”"), [i for i in items if i]
+    headed = _HEADED_LIST_RE.search(text.strip())
+    names = _names_in(headed.group("names")) if headed else []
+    if names:
+        return text.strip()[:headed.start()].strip(" \n.;,:\"“”("), names
+    names = _names_in(text)
+    if names:
+        return "", names
+    inline = _INLINE_LIST_RE.search(text.strip())
+    names = _names_in(inline.group("names")) if inline else []
+    if names:
+        return text.strip()[:inline.start()].strip(" \n.;,:\"“”("), names
+    return text.strip(), []
+
+
+def _list_labels(text: str) -> List["re.Match[str]"]:
+    """The labels of a text's list: i) ii) …, 1. 2. …, (a) (b) …, or bullets; of the outer list when
+    an entry has one of its own. [] when there is no list."""
+    runs: Dict[str, List["re.Match[str]"]] = {}
+    for m in _LIST_LABEL_RE.finditer(text):
+        roman, digits, letter = m.group(1), m.group(2), m.group(3) or m.group(4)
+        kind = "roman" if roman else "digit" if digits else "letter" if letter else "bullet"
+        run = runs.setdefault(kind, [])
+        number = ((_ROMAN.index(roman.lower()) + 1 if roman.lower() in _ROMAN else 0) if roman else int(digits) if digits
+                  else ord(letter.lower()) - ord("a") + 1 if letter else len(run) + 1)
+        if number == len(run) + 1:
+            run.append(m)
+    lists = [run for run in runs.values() if len(run) >= 2]
+    if lists:
+        return min(lists, key=lambda run: run[0].start())
+    one = runs.get("roman") or []
+    return one if one and text[:one[0].start()].strip() and not _REFERS_RE.search(text[:one[0].start()]) else []
+
+
+def _names_in(text: str) -> List[str]:
+    """"Rhizobium, Azotobacter and Nostoc" → the three names; [] when the text is no list of names."""
+    names = [n.strip(" .\t\n") for n in re.split(r"[,;،\n]|\s+(?:and|&|और|तथा|व|आणि|و)\s+|\s+و(?=ال)", text)]
+    names = [n for n in names if sum(ch.isalpha() for ch in n) >= 2]
+    return names if len(names) >= 2 and all(len(n.split()) <= _LISTED_MAX and not SENTENCE_WORD_RE.search(n) for n in names) else []
+
+
+def listed_names(key: str) -> List[str]:
+    """The names a model answer lists ("Appendix, tail bone (coccyx), ear muscles"), when its list
+    is one of names. Code can find a name in an answer; a sentence is for the model to judge."""
+    _, items = key_list(key)
+    if len(items) < 2 or any(len(re.sub(r"\([^)]*\)", " ", i).split()) > _LISTED_MAX for i in items):
+        return []
+    return items
+
+
+def name_found(name: str, answer: str) -> bool:
+    """A listed name is in the answer: the name, or the other name in its brackets ("tail bone (coccyx)")."""
+    forms = [re.sub(r"\([^)]*\)", " ", name)] + re.findall(r"\(([^)]{3,})\)", name) + [f for f in re.split(r"\s*/\s*", name) if f != name]
+    return any(keyword_found(f, answer) for f in forms if re.search(r"[^\W\d_]{3}", f))
+
+
 def match_keywords(answer: str, keywords: Sequence[str]) -> Dict[str, bool]:
     return {k: keyword_found(k, answer) for k in keywords if k and k.strip()}
+
+
+def names_award(criterion: Criterion, answer: str) -> Tuple[float, List[str], List[str]]:
+    """(marks for the model answer's names found in the answer, names found, []) for a line that
+    asks for a number of them. Other right examples are for the model to judge."""
+    found = [n for n in criterion.names if name_found(n, answer)]
+    return round(min(min(len(found), criterion.pick) * criterion.per, criterion.marks), 4), found, []
 
 
 def keyword_award(criterion: Criterion, answer: str) -> Tuple[float, List[str], List[str]]:

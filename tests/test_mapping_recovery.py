@@ -393,6 +393,7 @@ def test_unresolved_gap_is_reported_to_teacher_even_without_images(monkeypatch, 
     caplog.set_level("INFO", logger="pipeline6")
     monkeypatch.setattr(p, "get_vl_model", lambda: (None, None))
     monkeypatch.setattr(p, "generate_with_vl", fake_generate)
+    monkeypatch.setattr(p, "MARK_BY", "whole")      # this fake gives marks, not verdicts (test_marking_by_pieces.py)
     paper = {"questions": [dict(part(f"Explain topic {i}"), number=i, answer={"text": "example"})
                            for i in range(1, 11)]}
     sheet = "\n".join(f"Q.{i} My answer to topic number {i}" for i in range(1, 11) if i != 5)

@@ -141,6 +141,8 @@ WHOLE_SHEET_MAX_PAGES=40
 # Answer mapping (see "How answers are matched to questions")
 # ANSWER_MAPPER=whole
 # MAPPER_USE_ANSWER_KEY=true
+# Marking of written answers (see "How a written answer is marked")
+# MARK_BY=pieces
 OCR_SERVER_URL=http://localhost:8000/ocrOutput
 # Optional remote endpoint. Only connection failures trigger fallback.
 OCR_FALLBACK_URL=
@@ -187,6 +189,67 @@ wrong questions. `student_labels.py` first turns the many ways of writing a labe
 | `ANSWER_MAPPER=labels` | the older reader, which only follows the written labels |
 | `MAPPER_USE_ANSWER_KEY=false` | never look at the model answers, not even to find an answer |
 
+### How a written answer is marked
+
+`marking_plan.py` first says what the marks of a part are for. The teacher's marking scheme decides. Without
+one, the question does: "What is biodiversity? Write any four steps to conserve it." (3 marks) gives 1 mark
+for the definition and ½ for each of four steps.
+
+Definitions, reasons, lists, differences, explanations and flow charts are then marked piece by piece
+(`answer_points.py`):
+
+1. Code cuts the answer into its statements: a sentence, a list entry, a name, a table row, an arrow of a chart.
+2. The model is asked about each statement on its own: which marking line does it answer, and is it right?
+   It is not asked for a mark, because a small model guesses marks, and guesses low. The service reads how
+   sure the model is of "right" and of "wrong".
+3. Code compares each statement with the points of the model answer. A statement that says the same is
+   more likely right. Spelling slips are allowed, but "anaerobic" is not "aerobic". A statement that says the
+   opposite ("the pressure increases" for "decreases"), turns a comparison round ("iron is stronger than
+   steel"), or gives one thing what belongs to another ("metals are brittle", "the lungs pump the blood"),
+   does not agree. A doubtful statement also gains or loses a little by the rest of the answer.
+4. Code adds up the marks of the right statements. The model writes the feedback below them, so that it
+   fits the marks. What was missing is read from the model answer.
+5. When the decision on a statement was close, and the other decision would change the marks, the answer gets
+   a note for the teacher: "The AI was not sure: “…” was counted as right". The app shows it as "Verify".
+
+The reason given for a mark names the right and the wrong statements in the student's own words.
+
+Marked as a whole, as before: calculations, letters, essays, programs, language exercises ("Change the
+voice"), questions with a drawing, answers without a model answer, and answers whose scheme says in words
+how to give the marks. Multiple choice, true or false and the like are marked by rule.
+
+| Setting | Meaning |
+|---------|---------|
+| `MARK_BY=pieces` (default) | as described above |
+| `MARK_BY=whole` | the model gives one reply with the marks of the whole answer, as before |
+
+Measured on 370 real answers of one Science paper (class 10) and on invented answers in other subjects. The
+fair marks come from reading each answer beside the model answer, not from a teacher. The model was
+Qwen2.5-VL-3B in a 6-bit version on a CPU, not the full model of the service.
+
+| Answers | Fair marks | Before | Now | Average miss per answer |
+|---------|-----------|--------|-----|-------------------------|
+| 146 real ones, looked at for the first time | 189.5 | 115 | 177.5 | 0.56 → 0.19 |
+| the same ones, after learning from the misses | 189.5 | 115 | 183.5 | 0.56 → 0.14 |
+| 224 real ones used to build it | 278.5 | 205.5 | 285.5 | 0.42 → 0.08 |
+| 30 invented ones, other subjects, for the first time | 40.5–44 | not measured | 45 | 0.15 |
+| 30 invented ones, half of them with a typical wrong statement, for the first time | 39.5–40.5 | 28 | 44 | 0.65 → 0.27 |
+| 30 more of that kind, for the first time | 37 | not measured | 35.5 | 0.32 |
+| these 60, after learning from the misses | 76.5–77.5 | not measured | 80 | 0.08 |
+
+Of the 370 real answers 315 now get the fair marks, 34 are ½ off and 21 are 1 or 2 marks off. "Verify" is shown on
+65 of them, about 6 on a sheet of 35 answers, and 26 of the 55 answers with wrong marks are among these 65. Of the
+305 answers without the note 29 are still wrong, all but one by ½ or 1 mark.
+
+Known limits:
+
+- A wrong statement still counts now and then, mostly for ½ or 1 mark, and "Verify" does not catch all of them.
+  The teacher has the last word.
+- A wrong statement that the small model itself believes ("a lake goes to the sea", "plastic is heavy and
+  costly") passes without the note. A right statement in quite other words than the model answer can be missed.
+- In Hindi, Marathi and Arabic the small model is often sure of a wrong statement: it gave marks to 7 of
+  18 wrong test answers. Check the marks of such papers by hand.
+
 ### Inspect one evaluation
 
 Use these settings in the evaluator's private `.env` and restart the evaluator.
@@ -222,6 +285,30 @@ Full text includes student work and the teacher's answer key. Keep logs private.
 `EVAL_LOG_TEXT=false` to hide the detailed text, or `LOG_SAVE=false` for console only.
 The service reads settings at startup. The process environment takes priority over the file.
 These controls are independent of telemetry and LangSmith.
+
+### Stopping an evaluation
+
+A request to `/evaluate-text`, `/v1/evaluate`, `/evaluate-paper` or `/preprocess-exam` can be stopped
+while it waits or runs. The model ends at its next token, nothing of the evaluation is kept, and the next
+one starts at once. A file it had sent to the OCR server is stopped there too. The ViaExam backend does
+this when a teacher presses **Stop** (`cancellation.py`, the same file as in the OCR server).
+
+- **By its id.** Send `X-Cancel-Id` (or `X-Trace-Run-Id`) with the request, then:
+
+  ```bash
+  curl -X POST "http://localhost:8006/v1/cancel" \
+    -H "Content-Type: application/json" \
+    -d '{"run_id": "<the id you sent>"}'
+  ```
+
+  It answers when the work is over, after 8 seconds at the latest:
+  `{"status": "success", "run_id": "…", "found": 1, "stopped": true}`. `found` is how many requests
+  with this id were here. `stopped` is false while one of them is still ending. A request with this id
+  that arrives in the next 10 minutes is refused, because it may still have been on its way.
+- **By hanging up.** A request also ends when its caller closes the connection.
+
+The stopped request gets HTTP 499 with `"error": "canceled"`. When `INTERNAL_API_TOKEN` is set,
+`/v1/cancel` needs the `X-Internal-Token` header like the other calls.
 
 ### Linux production
 
